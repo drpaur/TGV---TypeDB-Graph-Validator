@@ -1,0 +1,219 @@
+"""Command-line interface for typedb-graph-validator (TGV)."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from typedb_graph_validator import __version__
+from typedb_graph_validator.bundle import load_policy_bundle, verify_live_typedb_schema
+from typedb_graph_validator.engine import run_graph_validation
+from typedb_graph_validator.fetcher import TypeDBNeighborhoodFetcher, commit_accepted_to_typedb
+from typedb_graph_validator.reporting import render_json, render_markdown
+from typedb_graph_validator.store import SQLiteTriageStore
+
+FORBIDDEN_PORTS = frozenset({1728, 1729, 1730, 1731, 1732})
+
+
+def validate_port(port: int) -> None:
+    if port in FORBIDDEN_PORTS or not (1024 <= port <= 65535):
+        raise ValueError(
+            f"Refusing TypeDB port {port}: ports 1728-1732 are reserved and forbidden, "
+            f"and port must be in range 1024..65535."
+        )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tgv-validator",
+        description=(
+            "Real-time continuous-import validator, 5-way issue triage, and actionable "
+            "resolution reporter for TypeDB 3.x (companion to typedb-schema-validator)."
+        ),
+    )
+    parser.add_argument(
+        "--policy-bundle",
+        required=True,
+        help="Path to the schema_hash-pinned Policy Bundle JSON emitted by TSV (--emit-policy-bundle).",
+    )
+    parser.add_argument(
+        "--ingest-jsonl",
+        required=True,
+        help="Path to the JSONL file of incoming entity/relation records.",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=2000,
+        help="Micro-batch size for streaming JSONL ingestion (default: 2000).",
+    )
+    parser.add_argument(
+        "--triage-db",
+        default=None,
+        help="Optional SQLite path for persistent WAL-mode triage store (auto-replay across runs).",
+    )
+    parser.add_argument(
+        "--export-dir",
+        default=None,
+        help="Optional directory to export deferred/quarantined/rejected JSONL and proposed_schema_patch.tql.",
+    )
+    parser.add_argument(
+        "--flush-deferred",
+        action="store_true",
+        help="Convert remaining deferred records into REJECT at end of ingestion.",
+    )
+    parser.add_argument(
+        "--min-gap-occurrences",
+        type=int,
+        default=1,
+        help="Minimum occurrence count required to surface a schema-gap proposal (default: 1).",
+    )
+    parser.add_argument(
+        "--schema-hint",
+        default="<schema_dir>",
+        help="Schema path shown in generated TSV back-check commands inside the report.",
+    )
+    parser.add_argument(
+        "--commit-live",
+        action="store_true",
+        help="Fetch rule-scoped neighbors from and commit accepted records to a live TypeDB 3.x database.",
+    )
+    parser.add_argument(
+        "--verify-live-schema",
+        action="store_true",
+        help="Check the live TypeDB 3.x catalog to confirm every bundle type exists before importing.",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Host address for live TypeDB connection (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=1799,
+        help="Port for live TypeDB connection (default: 1799; ports 1728-1732 forbidden).",
+    )
+    parser.add_argument(
+        "--db",
+        default="typeql_tgv",
+        help="Target TypeDB database name for --commit-live / --verify-live-schema (default: typeql_tgv).",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("markdown", "json", "both"),
+        default="markdown",
+        help="Report output format (default: markdown).",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Write Markdown report to this file (stdout if omitted when format is markdown).",
+    )
+    parser.add_argument(
+        "--json-output",
+        default=None,
+        help="Write JSON report to this file (stdout if omitted when format is json).",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit with code 1 if any QUARANTINE or SCHEMA_CHANGE_CANDIDATE is produced in addition to REJECT.",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress progress messages on stderr.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    log = (lambda _msg: None) if args.quiet else (lambda msg: print(msg, file=sys.stderr))
+
+    store = None
+    driver = None
+    try:
+        bundle = load_policy_bundle(args.policy_bundle)
+        if args.commit_live or args.verify_live_schema:
+            validate_port(args.port)
+            from typedb.driver import Credentials, DriverOptions, DriverTlsConfig, TypeDB  # type: ignore[import-untyped]
+
+            driver = TypeDB.driver(
+                f"{args.host}:{args.port}",
+                Credentials("admin", "password"),
+                DriverOptions(DriverTlsConfig.disabled()),
+            )
+
+        missing_types: list[str] = []
+        if args.verify_live_schema and driver is not None:
+            log(f"[SCHEMA] Verifying live TypeDB catalog '{args.db}' against bundle {bundle.schema_hash[:12]}...")
+            missing_types = verify_live_typedb_schema(driver, args.db, bundle)
+            if missing_types:
+                log(f"[ERROR] Live DB missing types from bundle: {', '.join(missing_types)}")
+
+        fetcher = None
+        commit_cb = None
+        if args.commit_live and driver is not None and not missing_types:
+            fetcher = TypeDBNeighborhoodFetcher(driver, args.db, bundle)
+            commit_cb = lambda accepted: commit_accepted_to_typedb(driver, args.db, bundle, accepted)
+
+        store = SQLiteTriageStore(args.triage_db) if args.triage_db else None
+        log(f"[TGV] Validating '{args.ingest_jsonl}' in micro-batches of {args.batch_size}...")
+        report = run_graph_validation(
+            bundle,
+            args.ingest_jsonl,
+            batch_size=args.batch_size,
+            store=store,
+            fetcher=fetcher,
+            flush_deferred=bool(args.flush_deferred),
+            export_dir=args.export_dir,
+            min_gap_occurrences=args.min_gap_occurrences,
+            missing_live_types=missing_types,
+            commit_live_callback=commit_cb,
+            schema_hint=args.schema_hint,
+        )
+    except (ValueError, RuntimeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        if store is not None:
+            store.close()
+        if driver is not None:
+            driver.close()
+
+    if args.format in ("markdown", "both"):
+        md_text = render_markdown(report)
+        if args.output:
+            out_p = Path(args.output)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(md_text, encoding="utf-8")
+        else:
+            sys.stdout.write(md_text)
+
+    if args.format in ("json", "both"):
+        json_text = render_json(report)
+        if args.json_output:
+            j_p = Path(args.json_output)
+            j_p.parent.mkdir(parents=True, exist_ok=True)
+            j_p.write_text(json_text, encoding="utf-8")
+        elif args.format == "json" or args.output:
+            sys.stdout.write(json_text)
+        else:
+            sys.stdout.write("\n" + json_text)
+
+    return report.exit_code(strict=args.strict)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

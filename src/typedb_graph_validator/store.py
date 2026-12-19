@@ -1,0 +1,567 @@
+"""Pluggable TriageStore implementations (InMemory + WAL-mode SQLite indexed by missing dependencies)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections import Counter
+from pathlib import Path
+from typing import Iterable, Protocol
+
+from typedb_graph_validator.models import (
+    DeltaRecord,
+    SchemaGapProposal,
+    TriageDisposition,
+    TriagedRecord,
+)
+
+_SQLITE_IN_CHUNK = 500
+
+
+class TriageStore(Protocol):
+    """Persistence interface for known keys, deferred records, conflicts, rejects, and schema-gap proposals."""
+
+    def record_known_keys(self, entries: Iterable[tuple[str, str]]) -> None: ...
+    def has_known_keys(self, keys: Iterable[str]) -> dict[str, str]: ...
+    def park_deferred(self, triaged: TriagedRecord) -> None: ...
+    def pop_ready_for_keys(self, available_keys: Iterable[str]) -> list[DeltaRecord]: ...
+    def flush_expired_deferred(self, reason: str = "unresolved_dependency_at_flush") -> list[TriagedRecord]: ...
+    def top_blocking_dependencies(self, limit: int = 20) -> list[tuple[str, int]]: ...
+    def record_quarantined(self, triaged: TriagedRecord) -> None: ...
+    def record_rejected(self, triaged: TriagedRecord) -> None: ...
+    def record_schema_gap(self, triaged: TriagedRecord, proposal: SchemaGapProposal) -> None: ...
+    def list_schema_gap_proposals(self, min_occurrences: int = 1) -> list[SchemaGapProposal]: ...
+    def counts(self) -> dict[str, int]: ...
+    def export_jsonl(self, out_dir: str | Path, *, min_gap_occurrences: int = 1) -> dict[str, Path]: ...
+    def close(self) -> None: ...
+
+
+def _write_exports(
+    out_dir: str | Path,
+    deferred_rows: list[dict],
+    quarantined_rows: list[dict],
+    rejected_rows: list[dict],
+    proposals: list[SchemaGapProposal],
+) -> dict[str, Path]:
+    dest = Path(out_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, Path] = {}
+
+    for fname, rows in (
+        ("deferred.jsonl", deferred_rows),
+        ("quarantined.jsonl", quarantined_rows),
+        ("rejected.jsonl", rejected_rows),
+    ):
+        fp = dest / fname
+        with fp.open("w", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        paths[fname] = fp
+
+    prop_json = dest / "schema_gap_proposals.json"
+    prop_json.write_text(
+        json.dumps([p.to_dict() for p in proposals], indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    paths["schema_gap_proposals.json"] = prop_json
+
+    tql_path = dest / "proposed_schema_patch.tql"
+    lines: list[str] = [
+        "# Candidate additive/relaxing TypeQL 3 schema changes synthesized by TGV (typedb-graph-validator).",
+        "# Validate back through TSV before applying:",
+        "#   typeql-validator <schema_dir> proposed_schema_patch.tql --diff-base-path <schema_dir> --require-additive --require-new-min-zero",
+        "",
+    ]
+    if proposals:
+        for p in proposals:
+            lines.append(
+                f"# [{p.gap_kind}] target={p.target} occurrences={p.occurrences} "
+                f"relaxing_or_additive={p.is_relaxing_or_additive}"
+            )
+            lines.append(p.proposed_tql.rstrip())
+            lines.append("")
+    else:
+        lines.append("# No schema-gap proposals recorded.")
+    tql_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    paths["proposed_schema_patch.tql"] = tql_path
+    return paths
+
+
+class InMemoryTriageStore:
+    """Fast in-memory ``TriageStore`` for tests and single-process ephemeral runs."""
+
+    def __init__(self) -> None:
+        self._known_keys: dict[str, str] = {}
+        self._deferred: dict[str, TriagedRecord] = {}
+        self._deps_to_rec: dict[str, set[str]] = {}
+        self._rec_to_deps: dict[str, set[str]] = {}
+        self._quarantined: list[TriagedRecord] = []
+        self._rejected: list[TriagedRecord] = []
+        self._schema_candidates: list[TriagedRecord] = []
+        self._proposals: dict[str, SchemaGapProposal] = {}
+
+    def record_known_keys(self, entries: Iterable[tuple[str, str]]) -> None:
+        for k, tname in entries:
+            self._known_keys[k] = tname
+
+    def has_known_keys(self, keys: Iterable[str]) -> dict[str, str]:
+        return {k: self._known_keys[k] for k in keys if k in self._known_keys}
+
+    def park_deferred(self, triaged: TriagedRecord) -> None:
+        rid = triaged.record.record_id
+        old_deps = self._rec_to_deps.pop(rid, set())
+        for d in old_deps:
+            s = self._deps_to_rec.get(d)
+            if s:
+                s.discard(rid)
+                if not s:
+                    del self._deps_to_rec[d]
+        deps = {d for d in triaged.missing_deps if d not in self._known_keys}
+        self._deferred[rid] = triaged
+        self._rec_to_deps[rid] = deps
+        for d in deps:
+            self._deps_to_rec.setdefault(d, set()).add(rid)
+
+    def pop_ready_for_keys(self, available_keys: Iterable[str]) -> list[DeltaRecord]:
+        out: list[DeltaRecord] = []
+        touched: set[str] = set()
+        for k in available_keys:
+            rids = self._deps_to_rec.pop(k, None)
+            if not rids:
+                continue
+            for rid in rids:
+                rec_deps = self._rec_to_deps.get(rid)
+                if rec_deps is not None:
+                    rec_deps.discard(k)
+                    touched.add(rid)
+        for rid in sorted(touched):
+            if not self._rec_to_deps.get(rid):
+                self._rec_to_deps.pop(rid, None)
+                tr = self._deferred.pop(rid, None)
+                if tr is not None:
+                    tr.record.metadata["_replayed_count"] = tr.replayed_count + 1
+                    out.append(tr.record)
+        return out
+
+    def top_blocking_dependencies(self, limit: int = 20) -> list[tuple[str, int]]:
+        counter = Counter({dep: len(rids) for dep, rids in self._deps_to_rec.items() if rids})
+        return sorted(counter.items(), key=lambda x: (-x[1], x[0]))[: max(0, int(limit))]
+
+    def record_quarantined(self, triaged: TriagedRecord) -> None:
+        self._quarantined.append(triaged)
+
+    def record_rejected(self, triaged: TriagedRecord) -> None:
+        self._rejected.append(triaged)
+
+    def record_schema_gap(self, triaged: TriagedRecord, proposal: SchemaGapProposal) -> None:
+        self._schema_candidates.append(triaged)
+        existing = self._proposals.get(proposal.signature)
+        if existing is None:
+            self._proposals[proposal.signature] = SchemaGapProposal(
+                signature=proposal.signature,
+                gap_kind=proposal.gap_kind,
+                target=proposal.target,
+                occurrences=1,
+                sample_record_ids=list(proposal.sample_record_ids[:5]),
+                sample_values=list(proposal.sample_values[:10]),
+                proposed_tql=proposal.proposed_tql,
+                is_relaxing_or_additive=proposal.is_relaxing_or_additive,
+            )
+        else:
+            existing.occurrences += 1
+            for sid in proposal.sample_record_ids:
+                if len(existing.sample_record_ids) < 5 and sid not in existing.sample_record_ids:
+                    existing.sample_record_ids.append(sid)
+            for sv in proposal.sample_values:
+                if len(existing.sample_values) < 10 and sv not in existing.sample_values:
+                    existing.sample_values.append(sv)
+
+    def flush_expired_deferred(self, reason: str = "unresolved_dependency_at_flush") -> list[TriagedRecord]:
+        flushed: list[TriagedRecord] = []
+        for rid in sorted(self._deferred):
+            tr = self._deferred[rid]
+            rem = sorted(self._rec_to_deps.get(rid, set()))
+            rej = TriagedRecord(
+                record=tr.record,
+                disposition=TriageDisposition.REJECT,
+                reason_code=reason,
+                detail=f"Deferred record expired with unresolved dependencies: {', '.join(rem)}.",
+                missing_deps=rem,
+                replayed_count=tr.replayed_count,
+            )
+            self._rejected.append(rej)
+            flushed.append(rej)
+        self._deferred.clear()
+        self._deps_to_rec.clear()
+        self._rec_to_deps.clear()
+        return flushed
+
+    def list_schema_gap_proposals(self, min_occurrences: int = 1) -> list[SchemaGapProposal]:
+        return sorted(
+            (p for p in self._proposals.values() if p.occurrences >= min_occurrences),
+            key=lambda p: (-p.occurrences, p.signature),
+        )
+
+    def counts(self) -> dict[str, int]:
+        return {
+            "known_keys": len(self._known_keys),
+            "deferred": len(self._deferred),
+            "quarantined": len(self._quarantined),
+            "schema_candidates": len(self._schema_candidates),
+            "schema_gap_proposals": len(self._proposals),
+            "rejected": len(self._rejected),
+        }
+
+    def export_jsonl(self, out_dir: str | Path, *, min_gap_occurrences: int = 1) -> dict[str, Path]:
+        return _write_exports(
+            out_dir,
+            [t.to_dict() for t in self._deferred.values()],
+            [t.to_dict() for t in self._quarantined],
+            [t.to_dict() for t in self._rejected],
+            self.list_schema_gap_proposals(min_occurrences=min_gap_occurrences),
+        )
+
+    def close(self) -> None:
+        return None
+
+
+class SQLiteTriageStore:
+    """Crash-safe WAL-mode SQLite ``TriageStore`` indexed by missing dependency keys."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.path))
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS known_keys (
+                key_val TEXT PRIMARY KEY,
+                type_name TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS deferred_records (
+                record_id TEXT PRIMARY KEY,
+                record_json TEXT NOT NULL,
+                reason_code TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                replayed_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS deferred_deps (
+                dep_key TEXT NOT NULL,
+                record_id TEXT NOT NULL,
+                PRIMARY KEY (dep_key, record_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_deferred_deps_key ON deferred_deps(dep_key);
+            CREATE INDEX IF NOT EXISTS idx_deferred_deps_rec ON deferred_deps(record_id);
+            CREATE TABLE IF NOT EXISTS quarantined_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                record_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS rejected_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                record_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS schema_candidates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                record_id TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS schema_gap_proposals (
+                signature TEXT PRIMARY KEY,
+                gap_kind TEXT NOT NULL,
+                target TEXT NOT NULL,
+                occurrences INTEGER NOT NULL,
+                sample_record_ids_json TEXT NOT NULL,
+                sample_values_json TEXT NOT NULL,
+                proposed_tql TEXT NOT NULL,
+                is_relaxing_or_additive INTEGER NOT NULL
+            );
+            """
+        )
+        self._conn.commit()
+
+    def record_known_keys(self, entries: Iterable[tuple[str, str]]) -> None:
+        rows = list(entries)
+        if not rows:
+            return
+        self._conn.executemany(
+            "INSERT OR REPLACE INTO known_keys (key_val, type_name) VALUES (?, ?)",
+            rows,
+        )
+        self._conn.commit()
+
+    def has_known_keys(self, keys: Iterable[str]) -> dict[str, str]:
+        unique_keys = list({str(k) for k in keys})
+        found: dict[str, str] = {}
+        for i in range(0, len(unique_keys), _SQLITE_IN_CHUNK):
+            chunk = unique_keys[i : i + _SQLITE_IN_CHUNK]
+            ph = ",".join("?" for _ in chunk)
+            cur = self._conn.execute(
+                f"SELECT key_val, type_name FROM known_keys WHERE key_val IN ({ph})",
+                chunk,
+            )
+            for kv, tn in cur.fetchall():
+                found[kv] = tn
+        return found
+
+    def park_deferred(self, triaged: TriagedRecord) -> None:
+        rid = triaged.record.record_id
+        known = self.has_known_keys(triaged.missing_deps)
+        rem_deps = sorted({d for d in triaged.missing_deps if d not in known})
+        self._conn.execute("DELETE FROM deferred_deps WHERE record_id = ?", (rid,))
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO deferred_records
+                (record_id, record_json, reason_code, detail, replayed_count)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                rid,
+                json.dumps(triaged.record.to_dict(), ensure_ascii=False),
+                triaged.reason_code,
+                triaged.detail,
+                int(triaged.replayed_count),
+            ),
+        )
+        if rem_deps:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO deferred_deps (dep_key, record_id) VALUES (?, ?)",
+                [(d, rid) for d in rem_deps],
+            )
+        self._conn.commit()
+
+    def pop_ready_for_keys(self, available_keys: Iterable[str]) -> list[DeltaRecord]:
+        avail = list({str(k) for k in available_keys})
+        if not avail:
+            return []
+        affected: set[str] = set()
+        for i in range(0, len(avail), _SQLITE_IN_CHUNK):
+            chunk = avail[i : i + _SQLITE_IN_CHUNK]
+            ph = ",".join("?" for _ in chunk)
+            cur = self._conn.execute(
+                f"SELECT DISTINCT record_id FROM deferred_deps WHERE dep_key IN ({ph})",
+                chunk,
+            )
+            for (rid,) in cur.fetchall():
+                affected.add(rid)
+            self._conn.execute(
+                f"DELETE FROM deferred_deps WHERE dep_key IN ({ph})",
+                chunk,
+            )
+        if not affected:
+            return []
+
+        ready_records: list[DeltaRecord] = []
+        aff_list = sorted(affected)
+        for i in range(0, len(aff_list), _SQLITE_IN_CHUNK):
+            chunk = aff_list[i : i + _SQLITE_IN_CHUNK]
+            ph = ",".join("?" for _ in chunk)
+            cur = self._conn.execute(
+                f"""
+                SELECT d.record_id, d.record_json, d.replayed_count
+                FROM deferred_records d
+                WHERE d.record_id IN ({ph})
+                  AND NOT EXISTS (
+                      SELECT 1 FROM deferred_deps x WHERE x.record_id = d.record_id
+                  )
+                ORDER BY d.record_id
+                """,
+                chunk,
+            )
+            rows = cur.fetchall()
+            if not rows:
+                continue
+            done_ids = [r[0] for r in rows]
+            done_ph = ",".join("?" for _ in done_ids)
+            self._conn.execute(f"DELETE FROM deferred_records WHERE record_id IN ({done_ph})", done_ids)
+            for _rid, rjson, rcnt in rows:
+                rec = DeltaRecord.from_dict(json.loads(rjson))
+                rec.metadata["_replayed_count"] = int(rcnt) + 1
+                ready_records.append(rec)
+        self._conn.commit()
+        return ready_records
+
+    def top_blocking_dependencies(self, limit: int = 20) -> list[tuple[str, int]]:
+        cur = self._conn.execute(
+            """
+            SELECT dep_key, COUNT(DISTINCT record_id) AS cnt
+            FROM deferred_deps
+            GROUP BY dep_key
+            ORDER BY cnt DESC, dep_key ASC
+            LIMIT ?
+            """,
+            (max(0, int(limit)),),
+        )
+        return [(str(r[0]), int(r[1])) for r in cur.fetchall()]
+
+    def flush_expired_deferred(self, reason: str = "unresolved_dependency_at_flush") -> list[TriagedRecord]:
+        cur = self._conn.execute(
+            "SELECT record_id, record_json, replayed_count FROM deferred_records ORDER BY record_id"
+        )
+        rows = cur.fetchall()
+        flushed: list[TriagedRecord] = []
+        for rid, rjson, rcnt in rows:
+            dep_cur = self._conn.execute(
+                "SELECT dep_key FROM deferred_deps WHERE record_id = ? ORDER BY dep_key",
+                (rid,),
+            )
+            rem = [d[0] for d in dep_cur.fetchall()]
+            rec = DeltaRecord.from_dict(json.loads(rjson))
+            rej = TriagedRecord(
+                record=rec,
+                disposition=TriageDisposition.REJECT,
+                reason_code=reason,
+                detail=f"Deferred record expired with unresolved dependencies: {', '.join(rem)}.",
+                missing_deps=rem,
+                replayed_count=int(rcnt),
+            )
+            self._conn.execute(
+                "INSERT INTO rejected_records (record_id, payload_json) VALUES (?, ?)",
+                (rid, json.dumps(rej.to_dict(), ensure_ascii=False)),
+            )
+            flushed.append(rej)
+        self._conn.execute("DELETE FROM deferred_deps")
+        self._conn.execute("DELETE FROM deferred_records")
+        self._conn.commit()
+        return flushed
+
+    def record_quarantined(self, triaged: TriagedRecord) -> None:
+        self._conn.execute(
+            "INSERT INTO quarantined_records (record_id, payload_json) VALUES (?, ?)",
+            (triaged.record.record_id, json.dumps(triaged.to_dict(), ensure_ascii=False)),
+        )
+        self._conn.commit()
+
+    def record_rejected(self, triaged: TriagedRecord) -> None:
+        self._conn.execute(
+            "INSERT INTO rejected_records (record_id, payload_json) VALUES (?, ?)",
+            (triaged.record.record_id, json.dumps(triaged.to_dict(), ensure_ascii=False)),
+        )
+        self._conn.commit()
+
+    def record_schema_gap(self, triaged: TriagedRecord, proposal: SchemaGapProposal) -> None:
+        self._conn.execute(
+            "INSERT INTO schema_candidates (record_id, signature, payload_json) VALUES (?, ?, ?)",
+            (
+                triaged.record.record_id,
+                proposal.signature,
+                json.dumps(triaged.to_dict(), ensure_ascii=False),
+            ),
+        )
+        cur = self._conn.execute(
+            """
+            SELECT occurrences, sample_record_ids_json, sample_values_json
+            FROM schema_gap_proposals WHERE signature = ?
+            """,
+            (proposal.signature,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            self._conn.execute(
+                """
+                INSERT INTO schema_gap_proposals
+                    (signature, gap_kind, target, occurrences, sample_record_ids_json,
+                     sample_values_json, proposed_tql, is_relaxing_or_additive)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    proposal.signature,
+                    proposal.gap_kind,
+                    proposal.target,
+                    1,
+                    json.dumps(proposal.sample_record_ids[:5], ensure_ascii=False),
+                    json.dumps(proposal.sample_values[:10], ensure_ascii=False),
+                    proposal.proposed_tql,
+                    1 if proposal.is_relaxing_or_additive else 0,
+                ),
+            )
+        else:
+            occ, sids_json, svals_json = row
+            sids = list(json.loads(sids_json))
+            svals = list(json.loads(svals_json))
+            for sid in proposal.sample_record_ids:
+                if len(sids) < 5 and sid not in sids:
+                    sids.append(sid)
+            for sv in proposal.sample_values:
+                if len(svals) < 10 and sv not in svals:
+                    svals.append(sv)
+            self._conn.execute(
+                """
+                UPDATE schema_gap_proposals
+                SET occurrences = ?, sample_record_ids_json = ?, sample_values_json = ?
+                WHERE signature = ?
+                """,
+                (int(occ) + 1, json.dumps(sids, ensure_ascii=False), json.dumps(svals, ensure_ascii=False), proposal.signature),
+            )
+        self._conn.commit()
+
+    def list_schema_gap_proposals(self, min_occurrences: int = 1) -> list[SchemaGapProposal]:
+        cur = self._conn.execute(
+            """
+            SELECT signature, gap_kind, target, occurrences, sample_record_ids_json,
+                   sample_values_json, proposed_tql, is_relaxing_or_additive
+            FROM schema_gap_proposals
+            WHERE occurrences >= ?
+            ORDER BY occurrences DESC, signature ASC
+            """,
+            (int(min_occurrences),),
+        )
+        return [
+            SchemaGapProposal(
+                signature=r[0],
+                gap_kind=r[1],
+                target=r[2],
+                occurrences=int(r[3]),
+                sample_record_ids=list(json.loads(r[4])),
+                sample_values=list(json.loads(r[5])),
+                proposed_tql=r[6],
+                is_relaxing_or_additive=bool(r[7]),
+            )
+            for r in cur.fetchall()
+        ]
+
+    def counts(self) -> dict[str, int]:
+        def _cnt(tbl: str) -> int:
+            return int(self._conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+
+        return {
+            "known_keys": _cnt("known_keys"),
+            "deferred": _cnt("deferred_records"),
+            "quarantined": _cnt("quarantined_records"),
+            "schema_candidates": _cnt("schema_candidates"),
+            "schema_gap_proposals": _cnt("schema_gap_proposals"),
+            "rejected": _cnt("rejected_records"),
+        }
+
+    def export_jsonl(self, out_dir: str | Path, *, min_gap_occurrences: int = 1) -> dict[str, Path]:
+        def_rows = [
+            {
+                "record_id": r[0],
+                "reason_code": r[2],
+                "detail": r[3],
+                "replayed_count": int(r[4]),
+                "record": json.loads(r[1]),
+            }
+            for r in self._conn.execute(
+                "SELECT record_id, record_json, reason_code, detail, replayed_count FROM deferred_records ORDER BY record_id"
+            ).fetchall()
+        ]
+        q_rows = [json.loads(r[0]) for r in self._conn.execute("SELECT payload_json FROM quarantined_records ORDER BY id").fetchall()]
+        rej_rows = [json.loads(r[0]) for r in self._conn.execute("SELECT payload_json FROM rejected_records ORDER BY id").fetchall()]
+        return _write_exports(
+            out_dir,
+            def_rows,
+            q_rows,
+            rej_rows,
+            self.list_schema_gap_proposals(min_occurrences=min_gap_occurrences),
+        )
+
+    def close(self) -> None:
+        self._conn.close()

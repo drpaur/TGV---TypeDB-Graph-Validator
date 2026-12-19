@@ -1,0 +1,678 @@
+{
+  "bundle_version": "1.0",
+  "schema_hash": "0f977bce721458dfe9d9ec40025d829e05db8d31837270bd89fbd5edd4d9ed22",
+  "types": {
+    "account_tier": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": null,
+      "values": [
+        "enterprise",
+        "free",
+        "pro"
+      ],
+      "range": null,
+      "ancestors": [
+        "account_tier"
+      ]
+    },
+    "actor": {
+      "kind": "entity",
+      "abstract": true,
+      "sub": null,
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "actor"
+      ]
+    },
+    "admin_membership": {
+      "kind": "relation",
+      "abstract": false,
+      "sub": "membership",
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "admin_membership",
+        "membership"
+      ]
+    },
+    "age": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "integer",
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "age"
+      ]
+    },
+    "community_group": {
+      "kind": "entity",
+      "abstract": false,
+      "sub": null,
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "community_group"
+      ]
+    },
+    "created_at": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "datetime",
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "created_at"
+      ]
+    },
+    "email": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": "[a-z0-9._+-]+@[a-z0-9.-]+\\.[a-z]{2,6}",
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "email"
+      ]
+    },
+    "endorsement": {
+      "kind": "relation",
+      "abstract": false,
+      "sub": null,
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "endorsement"
+      ]
+    },
+    "endorsement_id": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "endorsement_id"
+      ]
+    },
+    "endorsement_note": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "endorsement_note"
+      ]
+    },
+    "group_id": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "group_id"
+      ]
+    },
+    "group_name": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "group_name"
+      ]
+    },
+    "handle": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": "@[a-z0-9_]{3,16}",
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "handle"
+      ]
+    },
+    "link_id": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "link_id"
+      ]
+    },
+    "membership": {
+      "kind": "relation",
+      "abstract": false,
+      "sub": null,
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "membership"
+      ]
+    },
+    "organization": {
+      "kind": "entity",
+      "abstract": false,
+      "sub": "actor",
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "organization",
+        "actor"
+      ]
+    },
+    "partnership": {
+      "kind": "relation",
+      "abstract": false,
+      "sub": null,
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "partnership"
+      ]
+    },
+    "person": {
+      "kind": "entity",
+      "abstract": false,
+      "sub": "actor",
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "person",
+        "actor"
+      ]
+    },
+    "user_id": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "user_id"
+      ]
+    }
+  },
+  "effective_owns": {
+    "actor": {
+      "created_at": {
+        "card": "1..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "datetime"
+      },
+      "user_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    },
+    "admin_membership": {
+      "link_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    },
+    "community_group": {
+      "group_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "group_name": {
+        "card": "1..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    },
+    "endorsement": {
+      "endorsement_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "endorsement_note": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    },
+    "membership": {
+      "link_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    },
+    "organization": {
+      "created_at": {
+        "card": "1..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "datetime"
+      },
+      "group_name": {
+        "card": "1..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "user_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    },
+    "partnership": {
+      "link_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    },
+    "person": {
+      "account_tier": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "enterprise",
+          "free",
+          "pro"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "age": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "integer"
+      },
+      "created_at": {
+        "card": "1..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "datetime"
+      },
+      "email": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": null,
+        "regex": "[a-z0-9._+-]+@[a-z0-9.-]+\\.[a-z]{2,6}",
+        "range": null,
+        "value_type": "string"
+      },
+      "handle": {
+        "card": "1..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": null,
+        "regex": "@[a-z0-9_]{3,16}",
+        "range": null,
+        "value_type": "string"
+      },
+      "user_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    }
+  },
+  "effective_roles": {
+    "admin_membership": {
+      "admin": {
+        "declaring_rel": "admin_membership",
+        "overrides": "member",
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "person"
+        ]
+      },
+      "group": {
+        "declaring_rel": "membership",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "community_group"
+        ]
+      }
+    },
+    "endorsement": {
+      "endorsed_link": {
+        "declaring_rel": "endorsement",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "admin_membership",
+          "membership"
+        ]
+      },
+      "endorser": {
+        "declaring_rel": "endorsement",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "person"
+        ]
+      }
+    },
+    "membership": {
+      "group": {
+        "declaring_rel": "membership",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "community_group"
+        ]
+      },
+      "member": {
+        "declaring_rel": "membership",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "actor",
+          "organization",
+          "person"
+        ]
+      }
+    },
+    "partnership": {
+      "partner": {
+        "declaring_rel": "partnership",
+        "overrides": null,
+        "min_card": 2,
+        "max_card": null,
+        "allowed_players": [
+          "actor",
+          "organization",
+          "person"
+        ]
+      }
+    }
+  },
+  "role_ancestors": {
+    "admin_membership": {
+      "admin": [
+        "admin",
+        "member"
+      ],
+      "group": [
+        "group"
+      ]
+    },
+    "endorsement": {
+      "endorsed_link": [
+        "endorsed_link"
+      ],
+      "endorser": [
+        "endorser"
+      ]
+    },
+    "membership": {
+      "group": [
+        "group"
+      ],
+      "member": [
+        "member"
+      ]
+    },
+    "partnership": {
+      "partner": [
+        "partner"
+      ]
+    }
+  },
+  "key_attrs": {
+    "actor": [
+      "user_id"
+    ],
+    "admin_membership": [
+      "link_id"
+    ],
+    "community_group": [
+      "group_id"
+    ],
+    "endorsement": [
+      "endorsement_id"
+    ],
+    "membership": [
+      "link_id"
+    ],
+    "organization": [
+      "user_id"
+    ],
+    "partnership": [
+      "link_id"
+    ],
+    "person": [
+      "user_id"
+    ]
+  },
+  "rbox_rules": {
+    "conditional_owns": [
+      {
+        "id": "pro_requires_email",
+        "owner": "person",
+        "when_attr": "account_tier",
+        "when_in": [
+          "pro",
+          "enterprise"
+        ],
+        "require_attrs": [
+          "email"
+        ],
+        "disposition": "REJECT",
+        "message": "Paid account tiers require a contact email."
+      }
+    ],
+    "irreflexive_relations": [
+      {
+        "id": "no_self_partnership",
+        "relation": "partnership",
+        "roles": [
+          "partner",
+          "partner"
+        ],
+        "disposition": "REJECT",
+        "message": "Partnership must link distinct actors."
+      }
+    ],
+    "asymmetric_relations": [],
+    "acyclic_relations": [],
+    "mutually_exclusive_relations": [
+      {
+        "id": "membership_vs_admin_note",
+        "rel_a": "membership",
+        "rel_b": "admin_membership",
+        "match_roles": [
+          [
+            "member",
+            "admin"
+          ],
+          [
+            "group",
+            "group"
+          ]
+        ],
+        "disposition": "QUARANTINE",
+        "message": "Actor already holds an overlapping membership/admin_membership on the same group."
+      }
+    ],
+    "numeric_comparisons": [],
+    "asp_rules": ""
+  },
+  "attribute_projection": {
+    "categorical": [
+      "account_tier"
+    ],
+    "presence_only": [
+      "email"
+    ],
+    "numeric": [],
+    "dropped_for_asp": [
+      "age",
+      "created_at",
+      "endorsement_id",
+      "endorsement_note",
+      "group_id",
+      "group_name",
+      "handle",
+      "link_id",
+      "user_id"
+    ]
+  },
+  "schema_gap_policy": {
+    "classify_unknown_enum_as_gap": true,
+    "classify_missing_owns_as_gap": true,
+    "classify_missing_plays_as_gap": true,
+    "classify_card_upper_as_gap": true,
+    "classify_unknown_type_as_gap": false,
+    "classify_unknown_attr_as_gap": false
+  }
+}

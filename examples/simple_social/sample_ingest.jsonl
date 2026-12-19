@@ -1,0 +1,10 @@
+{"record_id": "m_deferred_ok", "kind": "relation", "type_name": "membership", "attributes": {"link_id": "L_EARLY"}, "roles": {"member": "U1", "group": "G1"}}
+{"record_id": "u1", "kind": "entity", "type_name": "person", "attributes": {"user_id": "U1", "created_at": "2026-01-01T00:00:00", "handle": "@alice_1", "email": "alice@example.org", "age": 30, "account_tier": "pro"}}
+{"record_id": "g1", "kind": "entity", "type_name": "community_group", "attributes": {"group_id": "G1", "group_name": "Graph Research"}}
+{"record_id": "u_bad_regex", "kind": "entity", "type_name": "person", "attributes": {"user_id": "U_BAD", "created_at": "2026-01-01T00:00:00", "handle": "INVALID_HANDLE"}}
+{"record_id": "u_new_tier", "kind": "entity", "type_name": "person", "attributes": {"user_id": "U_TEAM", "created_at": "2026-01-01T00:00:00", "handle": "@team_user", "account_tier": "team"}}
+{"record_id": "u_missing_email", "kind": "entity", "type_name": "person", "attributes": {"user_id": "U_NO_MAIL", "created_at": "2026-01-01T00:00:00", "handle": "@no_email", "account_tier": "pro"}}
+{"record_id": "u_org", "kind": "entity", "type_name": "organization", "attributes": {"user_id": "ORG1", "created_at": "2026-01-01T00:00:00", "group_name": "Acme Lab"}}
+{"record_id": "org_admin_gap", "kind": "relation", "type_name": "admin_membership", "attributes": {"link_id": "L_ORG_ADM"}, "roles": {"admin": "ORG1", "group": "G1"}}
+{"record_id": "m_admin_conflict", "kind": "relation", "type_name": "admin_membership", "attributes": {"link_id": "L_ADM_U1"}, "roles": {"admin": "U1", "group": "G1"}}
+{"record_id": "m_orphan", "kind": "relation", "type_name": "membership", "attributes": {"link_id": "L_ORPHAN"}, "roles": {"member": "U_NEVER_ARRIVES", "group": "G1"}}

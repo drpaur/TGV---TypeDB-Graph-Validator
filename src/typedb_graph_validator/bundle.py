@@ -1,0 +1,123 @@
+"""Policy Bundle loader and live TypeDB 3.x schema-catalog verification for TGV."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+DEFAULT_SCHEMA_GAP_POLICY: dict[str, bool] = {
+    "classify_unknown_enum_as_gap": True,
+    "classify_missing_owns_as_gap": True,
+    "classify_missing_plays_as_gap": True,
+    "classify_card_upper_as_gap": True,
+    "classify_unknown_type_as_gap": False,
+    "classify_unknown_attr_as_gap": False,
+}
+
+
+@dataclass
+class PolicyBundle:
+    """Versioned, ``schema_hash``-pinned bundle emitted by ``typedb-schema-validator`` (TSV)."""
+
+    bundle_version: str
+    schema_hash: str
+    types: dict[str, dict[str, Any]]
+    effective_owns: dict[str, dict[str, dict[str, Any]]]
+    effective_roles: dict[str, dict[str, dict[str, Any]]]
+    role_ancestors: dict[str, dict[str, list[str]]]
+    key_attrs: dict[str, list[str]]
+    rbox_rules: dict[str, Any] = field(default_factory=dict)
+    attribute_projection: dict[str, list[str]] = field(default_factory=dict)
+    schema_gap_policy: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_SCHEMA_GAP_POLICY))
+
+    @property
+    def has_cross_edge_asp_rules(self) -> bool:
+        """True if Tier 2 Multi-Shot Clingo solving is required for any configured RBox rule."""
+        return bool(
+            self.rbox_rules.get("asymmetric_relations")
+            or self.rbox_rules.get("mutually_exclusive_relations")
+            or (self.rbox_rules.get("asp_rules") or "").strip()
+        )
+
+    def verify_schema_hash(self, other_hash: str) -> None:
+        """Raise ``ValueError`` if runtime schema fingerprint drifts from this bundle."""
+        if other_hash != self.schema_hash:
+            raise ValueError(
+                f"Schema hash mismatch: policy bundle targets {self.schema_hash[:12]}, "
+                f"but caller reports {other_hash[:12]}. Re-export the policy bundle with TSV."
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bundle_version": self.bundle_version,
+            "schema_hash": self.schema_hash,
+            "types": self.types,
+            "effective_owns": self.effective_owns,
+            "effective_roles": self.effective_roles,
+            "role_ancestors": self.role_ancestors,
+            "key_attrs": self.key_attrs,
+            "rbox_rules": self.rbox_rules,
+            "attribute_projection": self.attribute_projection,
+            "schema_gap_policy": self.schema_gap_policy,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PolicyBundle:
+        if not isinstance(data, dict) or "schema_hash" not in data:
+            raise ValueError("Invalid PolicyBundle payload: missing 'schema_hash'.")
+        policy = dict(DEFAULT_SCHEMA_GAP_POLICY)
+        policy.update({k: bool(v) for k, v in (data.get("schema_gap_policy") or {}).items()})
+        return cls(
+            bundle_version=str(data.get("bundle_version", "1.0")),
+            schema_hash=str(data["schema_hash"]),
+            types=dict(data.get("types") or {}),
+            effective_owns=dict(data.get("effective_owns") or {}),
+            effective_roles=dict(data.get("effective_roles") or {}),
+            role_ancestors=dict(data.get("role_ancestors") or {}),
+            key_attrs=dict(data.get("key_attrs") or {}),
+            rbox_rules=dict(data.get("rbox_rules") or {}),
+            attribute_projection=dict(data.get("attribute_projection") or {}),
+            schema_gap_policy=policy,
+        )
+
+
+def save_policy_bundle(bundle: PolicyBundle, path: str | Path) -> Path:
+    """Serialize a ``PolicyBundle`` to JSON."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(bundle.to_dict(), indent=2, sort_keys=False), encoding="utf-8")
+    return p
+
+
+def load_policy_bundle(path: str | Path) -> PolicyBundle:
+    """Load a ``PolicyBundle`` emitted by TSV from JSON."""
+    p = Path(path)
+    if not p.exists():
+        raise ValueError(f"Policy bundle file does not exist: {p}")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    return PolicyBundle.from_dict(data)
+
+
+def verify_live_typedb_schema(driver: Any, database: str, bundle: PolicyBundle) -> list[str]:
+    """Check the live TypeDB 3.x type catalog against ``bundle.types``.
+
+    Returns a sorted list of missing type labels (empty list means every expected
+    entity, relation, and attribute type exists in the live database).
+    """
+    from typedb.driver import TransactionType  # type: ignore[import-untyped]
+
+    live_types: set[str] = set()
+    with driver.transaction(database, TransactionType.READ) as tx:
+        for base_kind in ("entity", "relation", "attribute"):
+            ans = tx.query(f"match {base_kind} $t; select $t;").resolve()
+            if not ans.is_concept_rows():
+                continue
+            for row in ans.as_concept_rows():
+                c = row.get("t")
+                if c is not None and c.is_type():
+                    lbl = c.get_label()
+                    if lbl not in ("entity", "relation", "attribute"):
+                        live_types.add(lbl)
+    return sorted(t for t in bundle.types if t not in live_types)

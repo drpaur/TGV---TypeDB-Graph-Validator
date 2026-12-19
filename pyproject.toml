@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "typedb-graph-validator"
+version = "0.1.0"
+description = "Real-time continuous-import validator, 5-way issue triage, and resolution reporter for TypeDB 3.x (companion to typedb-schema-validator)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "typedb-graph-validator contributors" },
+]
+keywords = ["typedb", "typeql", "graph", "validator", "ingestion", "asp", "clingo", "triage", "rbox", "abox"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Database",
+    "Topic :: Software Development :: Quality Assurance",
+]
+# Intentionally slim runtime dependencies: NO Z3, NO Owlready2, NO Java, NO interegular.
+dependencies = [
+    "clingo>=5.8.0",
+    "clingexplaid>=1.5.0",
+    "PyYAML>=6.0",
+    "typedb-driver>=3.14,<3.15",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+tgv-validator = "typedb_graph_validator.cli:main"
+typedb-graph-validator = "typedb_graph_validator.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "live: requires Docker and a TypeDB 3.x image",
+]
