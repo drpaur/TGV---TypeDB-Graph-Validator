@@ -1,4 +1,4 @@
-"""Self-contained TypeDB 3.x rule-scoped neighborhood fetchers & live committer for TGV."""
+"""Self-contained TypeDB 3.x batched disjunctive READ fetcher & batched idempotent PUT committer."""
 
 from __future__ import annotations
 
@@ -24,9 +24,7 @@ def format_tql_literal(val: Any, value_type: str | None) -> str:
     if vt == "double":
         return repr(float(val))
     if vt in ("datetime", "datetime-tz", "date"):
-        if isinstance(val, datetime):
-            return val.isoformat()
-        if isinstance(val, date):
+        if isinstance(val, (datetime, date)):
             return val.isoformat()
         return str(val).strip()
     if isinstance(val, (int, float)) and not vt:
@@ -43,7 +41,7 @@ class NeighborhoodFetcher(Protocol):
 
 
 class InMemoryNeighborhoodFetcher:
-    """Fast O(1) indexed in-memory DB simulation for unit tests, dry-runs, and offline batch gates."""
+    """Fast O(1) indexed in-memory DB neighbor lookup for single-process & shard workers."""
 
     def __init__(self, initial_records: list[DeltaRecord] | None = None) -> None:
         self._entities_by_key: dict[str, DeltaRecord] = {}
@@ -137,17 +135,28 @@ def _find_key_attr(bundle: PolicyBundle, type_name: str) -> str | None:
 
 
 class TypeDBNeighborhoodFetcher:
-    """Exact-key, pair-scoped TypeDB 3.x neighborhood fetcher (avoids supernode/hub expansion)."""
+    """Batched disjunctive pair-scoped TypeDB 3.x neighborhood fetcher (avoids hub expansion & N+1 round-trips)."""
 
-    def __init__(self, driver: Any, database: str, bundle: PolicyBundle, *, chunk_size: int = 100) -> None:
+    def __init__(
+        self,
+        driver: Any,
+        database: str,
+        bundle: PolicyBundle,
+        *,
+        chunk_size: int = 100,
+        pair_chunk_size: int = 50,
+    ) -> None:
         self.driver = driver
         self.database = database
         self.bundle = bundle
         self.chunk_size = max(1, int(chunk_size))
+        self.pair_chunk_size = max(1, int(pair_chunk_size))
+        self.read_tx_count: int = 0
 
     def _run_read(self, query: str) -> list[dict[str, Any]]:
         from typedb.driver import TransactionType  # type: ignore[import-untyped]
 
+        self.read_tx_count += 1
         with self.driver.transaction(self.database, TransactionType.READ) as tx:
             ans = tx.query(query).resolve()
             if not ans.is_concept_rows():
@@ -194,19 +203,20 @@ class TypeDBNeighborhoodFetcher:
                         found[str(row["k"])] = str(row["x"])
         return found
 
-    def _query_pair_relations(
+    def _query_pair_batch(
         self,
         rel_type: str,
         r1: str,
-        p1: str,
         r2: str,
-        p2: str,
         key_attr_p1: str,
         key_attr_p2: str,
         rel_key_attr: str | None,
-        context_attrs: list[str],
+        context_attrs: tuple[str, ...],
+        pairs: list[tuple[str, str]],
     ) -> list[DeltaRecord]:
-        select_vars = ["$rel"]
+        if not pairs:
+            return []
+        select_vars = ["$rel", "$k1", "$k2"]
         extra_match: list[str] = []
         if rel_key_attr:
             extra_match.append(f"  $rel has {rel_key_attr} $rk;")
@@ -219,10 +229,21 @@ class TypeDBNeighborhoodFetcher:
                 select_vars.append(v)
                 ctx_vars.append((cattr, v[1:]))
 
+        if len(pairs) == 1:
+            p1, p2 = pairs[0]
+            pair_pred = f'  $k1 == "{_escape_tql_str(p1)}";\n  $k2 == "{_escape_tql_str(p2)}";'
+        else:
+            branches = [
+                f'{{ $k1 == "{_escape_tql_str(p1)}"; $k2 == "{_escape_tql_str(p2)}"; }}'
+                for p1, p2 in pairs
+            ]
+            pair_pred = "  " + " or ".join(branches) + ";"
+
         q = (
             "match\n"
-            f'  $p1 has {key_attr_p1} "{_escape_tql_str(p1)}";\n'
-            f'  $p2 has {key_attr_p2} "{_escape_tql_str(p2)}";\n'
+            f"  $p1 has {key_attr_p1} $k1;\n"
+            f"  $p2 has {key_attr_p2} $k2;\n"
+            f"{pair_pred}\n"
             f"  $rel isa {rel_type}, links ({r1}: $p1, {r2}: $p2);\n"
             + ("\n".join(extra_match) + "\n" if extra_match else "")
             + f"select {', '.join(select_vars)};"
@@ -230,7 +251,9 @@ class TypeDBNeighborhoodFetcher:
         rows = self._run_read(q)
         out: list[DeltaRecord] = []
         for i_r, row in enumerate(rows):
-            rk_val = str(row["rk"]) if "rk" in row else f"db:{rel_type}:{r1}={p1}:{r2}={p2}:{i_r}"
+            p1_v = str(row.get("k1", ""))
+            p2_v = str(row.get("k2", ""))
+            rk_val = str(row["rk"]) if "rk" in row else f"db:{rel_type}:{r1}={p1_v}:{r2}={p2_v}:{i_r}"
             attrs: dict[str, list[Any]] = {}
             if rel_key_attr and "rk" in row:
                 attrs[rel_key_attr] = [row["rk"]]
@@ -244,7 +267,7 @@ class TypeDBNeighborhoodFetcher:
                     type_name=str(row.get("rel", rel_type)),
                     key_value=str(row["rk"]) if "rk" in row else None,
                     attributes=attrs,
-                    roles={r1: [p1], r2: [p2]},
+                    roles={r1: [p1_v], r2: [p2_v]},
                 )
             )
         return out
@@ -278,34 +301,33 @@ class TypeDBNeighborhoodFetcher:
                     return k
             return None
 
-        found: dict[str, DeltaRecord] = {}
-        seen_queries: set[tuple[str, str, str, str, str]] = set()
+        # Group all pair probes by query shape so each chunk runs in ONE disjunctive READ tx
+        grouped: dict[tuple[str, str, str, str, str, str | None, tuple[str, ...]], list[tuple[str, str]]] = defaultdict(list)
+        seen_sigs: set[tuple[str, str, str, str, str]] = set()
 
         for rec in records:
             if rec.kind != "relation":
                 continue
+            ancs = bundle.types.get(rec.type_name, {}).get("ancestors") or []
             for rule in asym_rules:
-                if str(rule["relation"]) not in (bundle.types.get(rec.type_name, {}).get("ancestors") or []):
+                if str(rule["relation"]) not in ancs:
                     continue
                 r1, r2 = str(rule["roles"][0]), str(rule["roles"][1])
                 for p1 in rec.roles.get(r1, []):
                     for p2 in rec.roles.get(r2, []):
                         for other_rel in _concrete_subtypes(str(rule["relation"])):
                             sig = (other_rel, r1, p2, r2, p1)
-                            if sig in seen_queries:
+                            if sig in seen_sigs:
                                 continue
-                            seen_queries.add(sig)
+                            seen_sigs.add(sig)
                             kp1 = _key_for_player(other_rel, r1, rec.player_types.get(p2))
                             kp2 = _key_for_player(other_rel, r2, rec.player_types.get(p1))
                             if not kp1 or not kp2:
                                 continue
-                            for hit in self._query_pair_relations(
-                                other_rel, r1, p2, r2, p1, kp1, kp2, _find_key_attr(bundle, other_rel), []
-                            ):
-                                found[hit.record_id] = hit
+                            gkey = (other_rel, r1, r2, kp1, kp2, _find_key_attr(bundle, other_rel), ())
+                            grouped[gkey].append((p2, p1))
 
             for rule in mutex_rules:
-                ancs = bundle.types.get(rec.type_name, {}).get("ancestors") or []
                 directions: list[bool] = []
                 if str(rule["rel_a"]) in ancs:
                     directions.append(True)
@@ -317,7 +339,7 @@ class TypeDBNeighborhoodFetcher:
                 if len(pairs) < 2:
                     continue
                 (ra1, rb1), (ra2, rb2) = pairs[0], pairs[1]
-                ctx_attrs = [str(a) for a in (rule.get("context_attrs") or [])]
+                ctx_attrs = tuple(sorted(str(a) for a in (rule.get("context_attrs") or [])))
                 for is_a in directions:
                     my_r1, oth_r1 = (ra1, rb1) if is_a else (rb1, ra1)
                     my_r2, oth_r2 = (ra2, rb2) if is_a else (rb2, ra2)
@@ -326,18 +348,23 @@ class TypeDBNeighborhoodFetcher:
                         for p2 in rec.roles.get(my_r2, []):
                             for other_rel in _concrete_subtypes(other_root):
                                 sig = (other_rel, oth_r1, p1, oth_r2, p2)
-                                if sig in seen_queries:
+                                if sig in seen_sigs:
                                     continue
-                                seen_queries.add(sig)
+                                seen_sigs.add(sig)
                                 kp1 = _key_for_player(other_rel, oth_r1, rec.player_types.get(p1))
                                 kp2 = _key_for_player(other_rel, oth_r2, rec.player_types.get(p2))
                                 if not kp1 or not kp2:
                                     continue
-                                for hit in self._query_pair_relations(
-                                    other_rel, oth_r1, p1, oth_r2, p2, kp1, kp2, _find_key_attr(bundle, other_rel), ctx_attrs
-                                ):
-                                    found[hit.record_id] = hit
+                                gkey = (other_rel, oth_r1, oth_r2, kp1, kp2, _find_key_attr(bundle, other_rel), ctx_attrs)
+                                grouped[gkey].append((p1, p2))
 
+        found: dict[str, DeltaRecord] = {}
+        for gkey, pair_list in grouped.items():
+            other_rel, r1, r2, kp1, kp2, rel_kattr, ctx_attrs = gkey
+            for i in range(0, len(pair_list), self.pair_chunk_size):
+                chunk = pair_list[i : i + self.pair_chunk_size]
+                for hit in self._query_pair_batch(other_rel, r1, r2, kp1, kp2, rel_kattr, ctx_attrs, chunk):
+                    found[hit.record_id] = hit
         return list(found.values())
 
     def record_committed(self, records: list[DeltaRecord]) -> None:
@@ -349,19 +376,37 @@ def commit_accepted_to_typedb(
     database: str,
     bundle: PolicyBundle,
     accepted: list[TriagedRecord],
+    *,
+    write_batch_size: int = 200,
+    idempotent: bool = True,
+    stats_out: dict[str, int] | None = None,
 ) -> tuple[int, list[tuple[str, str]]]:
-    """Commit accepted ``TriagedRecord`` entities (first) and relations (second) to TypeDB 3.x."""
+    """Commit accepted entities (first) and relations (second) in batched WRITE transactions.
+
+    Uses TypeQL 3 idempotent ``put`` by default so re-importing existing ``@key`` records succeeds cleanly.
+    If a batch transaction fails, recursively bisects the chunk to isolate only the failing record(s).
+    """
     from typedb.driver import TransactionType  # type: ignore[import-untyped]
 
+    bsz = max(1, int(write_batch_size))
     ents = [t.record for t in accepted if t.record.kind == "entity"]
     rels = [t.record for t in accepted if t.record.kind == "relation"]
     committed = 0
     errors: list[tuple[str, str]] = []
+    write_tx_count = 0
+    bisect_fallbacks = 0
 
     known_type_by_key: dict[str, str] = {}
-    for rec in ents:
-        if rec.key_value:
-            known_type_by_key[rec.key_value] = rec.type_name
+    for rec in ents + rels:
+        kv = rec.key_value
+        if not kv:
+            for kattr in bundle.key_attrs.get(rec.type_name, []):
+                vals = rec.attributes.get(kattr)
+                if vals:
+                    kv = str(vals[0])
+                    break
+        if kv:
+            known_type_by_key[kv] = rec.type_name
 
     missing_for_lookup: set[str] = set()
     for rec in rels:
@@ -382,51 +427,75 @@ def commit_accepted_to_typedb(
                 clauses.append(f"has {attr} {format_tql_literal(v, vt)}")
         return clauses
 
-    for rec in ents:
+    def _entity_query(rec: DeltaRecord, var_name: str = "$x") -> str:
         clauses = _build_has_clauses(rec.type_name, rec.attributes)
-        head = f"$x isa {rec.type_name}"
-        stmt = ", ".join([head] + clauses) + ";"
-        q = f"insert\n  {stmt}"
-        try:
-            with driver.transaction(database, TransactionType.WRITE) as tx:
-                tx.query(q).resolve()
-                tx.commit()
-            committed += 1
-        except Exception as exc:  # noqa: BLE001
-            errors.append((rec.record_id, f"{type(exc).__name__}: {exc}"))
+        head = f"{var_name} isa {rec.type_name}"
+        kw = "put" if idempotent else "insert"
+        return f"{kw}\n  " + ", ".join([head] + clauses) + ";"
 
-    for rec in rels:
+    def _relation_query(rec: DeltaRecord) -> tuple[str | None, str | None]:
         match_lines: list[str] = []
         role_parts: list[str] = []
         p_vars: dict[str, str] = {}
-        ok = True
         for role, pkeys in sorted(rec.roles.items()):
             for pk in pkeys:
                 if pk not in p_vars:
                     ptype = rec.player_types.get(pk) or known_type_by_key.get(pk)
                     kattr = _find_key_attr(bundle, ptype) if ptype else None
                     if not ptype or not kattr:
-                        errors.append((rec.record_id, f"Cannot resolve key attribute for player {pk!r} (type={ptype!r})."))
-                        ok = False
-                        break
+                        return None, f"Cannot resolve key attribute for player {pk!r} (type={ptype!r})."
                     v = f"$p{len(p_vars) + 1}"
                     p_vars[pk] = v
                     match_lines.append(f'  {v} isa {ptype}, has {kattr} "{_escape_tql_str(pk)}";')
                 role_parts.append(f"{role}: {p_vars[pk]}")
-            if not ok:
-                break
-        if not ok:
-            continue
         clauses = _build_has_clauses(rec.type_name, rec.attributes)
         rel_head = f"({', '.join(role_parts)}) isa {rec.type_name}"
-        stmt = ", ".join([rel_head] + clauses) + ";"
-        q = "match\n" + "\n".join(match_lines) + "\ninsert\n  " + stmt
+        kw = "put" if idempotent else "insert"
+        return "match\n" + "\n".join(match_lines) + f"\n{kw}\n  " + ", ".join([rel_head] + clauses) + ";", None
+
+    def _commit_queries_chunk(items: list[tuple[str, str]], *, combine_insert: bool = False) -> None:
+        nonlocal committed, write_tx_count, bisect_fallbacks
+        if not items:
+            return
         try:
+            write_tx_count += 1
             with driver.transaction(database, TransactionType.WRITE) as tx:
-                tx.query(q).resolve()
+                if combine_insert and len(items) > 1 and not idempotent:
+                    body = "\n".join(
+                        q.replace("insert\n", "", 1).replace("$x ", f"$x{i} ", 1)
+                        for i, (_rid, q) in enumerate(items)
+                    )
+                    tx.query("insert\n" + body).resolve()
+                else:
+                    for _rid, q in items:
+                        tx.query(q).resolve()
                 tx.commit()
-            committed += 1
+            committed += len(items)
         except Exception as exc:  # noqa: BLE001
-            errors.append((rec.record_id, f"{type(exc).__name__}: {exc}"))
+            if len(items) == 1:
+                errors.append((items[0][0], f"{type(exc).__name__}: {exc}"))
+                return
+            bisect_fallbacks += 1
+            mid = len(items) // 2
+            _commit_queries_chunk(items[:mid], combine_insert=combine_insert)
+            _commit_queries_chunk(items[mid:], combine_insert=combine_insert)
+
+    ent_items = [(r.record_id, _entity_query(r)) for r in ents]
+    for i in range(0, len(ent_items), bsz):
+        _commit_queries_chunk(ent_items[i : i + bsz], combine_insert=not idempotent)
+
+    rel_items: list[tuple[str, str]] = []
+    for r in rels:
+        q, err = _relation_query(r)
+        if err is not None or q is None:
+            errors.append((r.record_id, err or "Failed to build relation query."))
+        else:
+            rel_items.append((r.record_id, q))
+    for i in range(0, len(rel_items), bsz):
+        _commit_queries_chunk(rel_items[i : i + bsz], combine_insert=False)
+
+    if stats_out is not None:
+        stats_out["write_tx_count"] = stats_out.get("write_tx_count", 0) + write_tx_count
+        stats_out["bisect_fallbacks"] = stats_out.get("bisect_fallbacks", 0) + bisect_fallbacks
 
     return committed, errors

@@ -1,0 +1,15 @@
+# Candidate additive/relaxing TypeQL 3 schema changes synthesized by TGV (typedb-graph-validator).
+# Validate back through TSV before applying:
+#   typeql-validator <schema_dir> proposed_schema_patch.tql --diff-base-path <schema_dir> --require-additive --require-new-min-zero
+
+# [missing_enum_value] target=population occurrences=3 relaxing_or_additive=True
+redefine
+  attribute population value string @values("adult", "general", "geriatric", "neonatal", "pediatric");
+
+# [missing_plays] target=gene plays primary_mechanism:target occurrences=2 relaxing_or_additive=True
+define
+  entity gene plays primary_mechanism:target;
+
+# [plays_card_upper_exceeded] target=drug plays primary_mechanism:agent occurrences=1 relaxing_or_additive=True
+redefine
+  entity drug plays primary_mechanism:agent @card(0..);

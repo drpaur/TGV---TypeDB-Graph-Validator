@@ -24,6 +24,7 @@ from typedb_graph_validator.models import (
     TriageDisposition,
     TriagedRecord,
 )
+from typedb_graph_validator.parallel import PartitionedDeltaGate
 from typedb_graph_validator.reporting import (
     GraphValidationReport,
     build_resolution_playbook,
@@ -45,6 +46,7 @@ __all__ = [
     "InMemoryTriageStore",
     "IncrementalDAGIndex",
     "NeighborhoodFetcher",
+    "PartitionedDeltaGate",
     "PolicyBundle",
     "ResolutionItem",
     "SQLiteTriageStore",

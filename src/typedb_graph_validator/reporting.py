@@ -33,6 +33,8 @@ _REJECT_ACTION_MAP: dict[str, str] = {
     "irreflexivity_violation": "Drop or fix the self-loop record where the same instance plays both ends of an irreflexive relation.",
     "disallowed_role_player": "Use a player subtype allowed to play this role, or add a `plays` declaration in the schema.",
     "dag_cycle_violation": "Break the cycle in the source data (inspect the reported node path) before re-ingesting the edge.",
+    "unique_value_collision": "Deduplicate or merge the conflicting entity/relation records sharing the `@unique` attribute value.",
+    "plays_card_upper_exceeded": "Remove duplicate role participation for this player, or widen the `plays ... @card(..)` upper bound in the schema (re-validate with TSV).",
     "unresolved_dependency_at_flush": "Ingest the missing referenced entity/relation keys first and re-run TGV, or remove dangling references from the source feed.",
 }
 

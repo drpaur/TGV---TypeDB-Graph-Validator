@@ -50,6 +50,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Micro-batch size for streaming JSONL ingestion (default: 2000).",
     )
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Number of anchor-key partitioned OS worker processes via ProcessPoolExecutor (default: 1).",
+    )
+    parser.add_argument(
+        "--write-batch-size",
+        type=int,
+        default=200,
+        help="Number of records per batched TypeDB WRITE transaction for --commit-live (default: 200).",
+    )
+    parser.add_argument(
+        "--no-idempotent",
+        action="store_true",
+        help="Use TypeQL 3 'insert' instead of idempotent 'put' when committing via --commit-live.",
+    )
+    parser.add_argument(
         "--triage-db",
         default=None,
         help="Optional SQLite path for persistent WAL-mode triage store (auto-replay across runs).",
@@ -164,25 +181,78 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         fetcher = None
         commit_cb = None
+        commit_stats: dict[str, int] = {}
         if args.commit_live and driver is not None and not missing_types:
             fetcher = TypeDBNeighborhoodFetcher(driver, args.db, bundle)
-            commit_cb = lambda accepted: commit_accepted_to_typedb(driver, args.db, bundle, accepted)
+            commit_cb = lambda accepted: commit_accepted_to_typedb(
+                driver,
+                args.db,
+                bundle,
+                accepted,
+                write_batch_size=args.write_batch_size,
+                idempotent=not args.no_idempotent,
+                stats_out=commit_stats,
+            )
 
         store = SQLiteTriageStore(args.triage_db) if args.triage_db else None
-        log(f"[TGV] Validating '{args.ingest_jsonl}' in micro-batches of {args.batch_size}...")
-        report = run_graph_validation(
-            bundle,
-            args.ingest_jsonl,
-            batch_size=args.batch_size,
-            store=store,
-            fetcher=fetcher,
-            flush_deferred=bool(args.flush_deferred),
-            export_dir=args.export_dir,
-            min_gap_occurrences=args.min_gap_occurrences,
-            missing_live_types=missing_types,
-            commit_live_callback=commit_cb,
-            schema_hint=args.schema_hint,
-        )
+        log(f"[TGV] Validating '{args.ingest_jsonl}' in micro-batches of {args.batch_size} (workers={args.workers})...")
+        if args.workers > 1 and not args.commit_live:
+            from typedb_graph_validator.engine import iter_jsonl_batches
+            from typedb_graph_validator.models import GateVerdict
+            from typedb_graph_validator.parallel import PartitionedDeltaGate
+            from typedb_graph_validator.reporting import GraphValidationReport, build_resolution_playbook
+
+            t_dir = Path(args.triage_db).with_suffix(".shards") if args.triage_db else None
+            pgate = PartitionedDeltaGate(bundle, workers=args.workers, triage_dir=t_dir)
+            try:
+                batches = iter_jsonl_batches(args.ingest_jsonl, batch_size=args.batch_size)
+                agg = GateVerdict(batch_id="all", schema_hash=bundle.schema_hash)
+                total_in = 0
+                for b in batches:
+                    total_in += len(b.records)
+                    v = pgate.validate_batch(b)
+                    agg.accepted.extend(v.accepted)
+                    agg.deferred.extend(v.deferred)
+                    agg.quarantined.extend(v.quarantined)
+                    agg.schema_candidates.extend(v.schema_candidates)
+                    agg.rejected.extend(v.rejected)
+                    agg.replayed_verdicts.extend(v.replayed_verdicts)
+                props = pgate.list_schema_gap_proposals(min_occurrences=args.min_gap_occurrences)
+                top_deps = pgate.top_blocking_dependencies(limit=20)
+                exp_hint = str(args.export_dir) if args.export_dir else "<export_dir>"
+                agg.stats = {"batches_processed": len(batches), "input_records": total_in, "workers": args.workers}
+                playbook = build_resolution_playbook(agg, props, top_deps, schema_hint=args.schema_hint, export_dir=exp_hint)
+                report = GraphValidationReport(
+                    schema_hash=bundle.schema_hash,
+                    source=str(args.ingest_jsonl),
+                    verdict=agg,
+                    proposals=props,
+                    top_blocking_deps=top_deps,
+                    resolution_items=playbook,
+                    missing_live_types=missing_types,
+                    schema_hint=args.schema_hint,
+                    export_dir_hint=exp_hint,
+                )
+            finally:
+                pgate.close()
+        else:
+            report = run_graph_validation(
+                bundle,
+                args.ingest_jsonl,
+                batch_size=args.batch_size,
+                store=store,
+                fetcher=fetcher,
+                flush_deferred=bool(args.flush_deferred),
+                export_dir=args.export_dir,
+                min_gap_occurrences=args.min_gap_occurrences,
+                missing_live_types=missing_types,
+                commit_live_callback=commit_cb,
+                schema_hint=args.schema_hint,
+            )
+            if commit_stats:
+                report.verdict.stats.update(commit_stats)
+            if fetcher is not None:
+                report.verdict.stats["read_tx_count"] = fetcher.read_tx_count
     except (ValueError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

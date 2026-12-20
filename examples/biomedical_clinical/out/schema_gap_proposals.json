@@ -1,0 +1,47 @@
+[
+  {
+    "signature": "missing_enum_value:population:neonatal",
+    "gap_kind": "missing_enum_value",
+    "target": "population",
+    "occurrences": 3,
+    "sample_record_ids": [
+      "clm_neonatal_1",
+      "clm_neonatal_2",
+      "clm_neonatal_3"
+    ],
+    "sample_values": [
+      "neonatal"
+    ],
+    "proposed_tql": "redefine\n  attribute population value string @values(\"adult\", \"general\", \"geriatric\", \"neonatal\", \"pediatric\");",
+    "is_relaxing_or_additive": true
+  },
+  {
+    "signature": "missing_plays:gene:primary_mechanism:target",
+    "gap_kind": "missing_plays",
+    "target": "gene plays primary_mechanism:target",
+    "occurrences": 2,
+    "sample_record_ids": [
+      "pm_gene_gap_1",
+      "pm_gene_gap_2"
+    ],
+    "sample_values": [
+      "gene"
+    ],
+    "proposed_tql": "define\n  entity gene plays primary_mechanism:target;",
+    "is_relaxing_or_additive": true
+  },
+  {
+    "signature": "plays_card_upper_exceeded:drug:primary_mechanism:agent",
+    "gap_kind": "plays_card_upper_exceeded",
+    "target": "drug plays primary_mechanism:agent",
+    "occurrences": 1,
+    "sample_record_ids": [
+      "pm_2_card_gap"
+    ],
+    "sample_values": [
+      "DRUG_01 (2>1)"
+    ],
+    "proposed_tql": "redefine\n  entity drug plays primary_mechanism:agent @card(0..);",
+    "is_relaxing_or_additive": true
+  }
+]

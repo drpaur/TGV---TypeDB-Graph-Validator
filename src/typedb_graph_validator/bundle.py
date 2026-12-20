@@ -31,6 +31,7 @@ class PolicyBundle:
     rbox_rules: dict[str, Any] = field(default_factory=dict)
     attribute_projection: dict[str, list[str]] = field(default_factory=dict)
     schema_gap_policy: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_SCHEMA_GAP_POLICY))
+    effective_plays_max_cards: dict[str, dict[str, int]] = field(default_factory=dict)
 
     @property
     def has_cross_edge_asp_rules(self) -> bool:
@@ -61,6 +62,7 @@ class PolicyBundle:
             "rbox_rules": self.rbox_rules,
             "attribute_projection": self.attribute_projection,
             "schema_gap_policy": self.schema_gap_policy,
+            "effective_plays_max_cards": self.effective_plays_max_cards,
         }
 
     @classmethod
@@ -69,6 +71,11 @@ class PolicyBundle:
             raise ValueError("Invalid PolicyBundle payload: missing 'schema_hash'.")
         policy = dict(DEFAULT_SCHEMA_GAP_POLICY)
         policy.update({k: bool(v) for k, v in (data.get("schema_gap_policy") or {}).items()})
+        raw_pmc = data.get("effective_plays_max_cards") or {}
+        plays_max_cards: dict[str, dict[str, int]] = {
+            str(pt): {str(rr): int(hi) for rr, hi in (rr_map or {}).items()}
+            for pt, rr_map in raw_pmc.items()
+        }
         return cls(
             bundle_version=str(data.get("bundle_version", "1.0")),
             schema_hash=str(data["schema_hash"]),
@@ -80,6 +87,7 @@ class PolicyBundle:
             rbox_rules=dict(data.get("rbox_rules") or {}),
             attribute_projection=dict(data.get("attribute_projection") or {}),
             schema_gap_policy=policy,
+            effective_plays_max_cards=plays_max_cards,
         )
 
 

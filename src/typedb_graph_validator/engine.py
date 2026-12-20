@@ -139,6 +139,18 @@ class DeltaGate:
         self.fetcher: NeighborhoodFetcher = fetcher if fetcher is not None else InMemoryNeighborhoodFetcher()
         self.max_replay_depth = max(1, int(max_replay_depth))
         self.dag_index = IncrementalDAGIndex()
+        for _rel, _src, _dst in self.store.load_dag_edges():
+            self.dag_index.add_edge(_rel, _src, _dst)
+
+        # Pre-index @unique (non-@key) attributes and finite plays @card(..hi) bounds
+        self._unique_attrs_by_type: dict[str, list[str]] = {}
+        for tname, owns_map in bundle.effective_owns.items():
+            uniq_attrs = sorted(
+                a for a, meta in owns_map.items() if bool(meta.get("unique")) and not bool(meta.get("key"))
+            )
+            if uniq_attrs:
+                self._unique_attrs_by_type[tname] = uniq_attrs
+        self._plays_max_by_type: dict[str, dict[str, int]] = bundle.effective_plays_max_cards
 
         # Pre-compiled Tier 0 caches
         self._regex_cache: dict[tuple[str, str], re.Pattern[str]] = {}
@@ -442,19 +454,33 @@ class DeltaGate:
 
         if gap_kind == "missing_enum_value" and attr is not None:
             sval = str(value)
-            existing = list((self.bundle.effective_owns.get(rec.type_name, {}).get(attr) or {}).get("values") or [])
-            if not existing:
-                existing = list(self.bundle.types.get(attr, {}).get("values") or [])
-            merged = sorted(set(existing) | {sval})
+            attr_info = self.bundle.types.get(attr, {})
+            attr_vals = list(attr_info.get("values") or [])
+            if attr_vals:
+                vtype = attr_info.get("value_type") or "string"
+                merged = sorted(set(attr_vals) | {sval})
+                vals_tql = ", ".join(f'"{v}"' for v in merged)
+                return SchemaGapProposal(
+                    signature=f"missing_enum_value:{attr}:{sval}",
+                    gap_kind=gap_kind,
+                    target=attr,
+                    occurrences=1,
+                    sample_record_ids=[rec.record_id],
+                    sample_values=[sval],
+                    proposed_tql=f"redefine\n  attribute {attr} value {vtype} @values({vals_tql});",
+                    is_relaxing_or_additive=True,
+                )
+            owns_vals = list((self.bundle.effective_owns.get(rec.type_name, {}).get(attr) or {}).get("values") or [])
+            merged = sorted(set(owns_vals) | {sval})
             vals_tql = ", ".join(f'"{v}"' for v in merged)
             return SchemaGapProposal(
-                signature=f"missing_enum_value:{attr}:{sval}",
+                signature=f"missing_enum_value:{rec.type_name}:{attr}:{sval}",
                 gap_kind=gap_kind,
-                target=attr,
+                target=f"{rec.type_name} owns {attr}",
                 occurrences=1,
                 sample_record_ids=[rec.record_id],
                 sample_values=[sval],
-                proposed_tql=f"redefine\n  attribute {attr} @values({vals_tql});",
+                proposed_tql=f"redefine\n  {kind} {rec.type_name} owns {attr} @values({vals_tql});",
                 is_relaxing_or_additive=True,
             )
 
@@ -1016,6 +1042,139 @@ class DeltaGate:
                 if rec.key_value:
                     known_keys[rec.key_value] = rec.type_name
 
+        # P1 Pre-check A: @unique attribute collisions (persistent store + intra-batch)
+        if survivors and self._unique_attrs_by_type:
+            uniq_checks: list[tuple[str, str, str, str]] = []
+            for rec in survivors:
+                u_attrs = self._unique_attrs_by_type.get(rec.type_name)
+                if not u_attrs:
+                    continue
+                ok = rec.key_value or rec.record_id
+                for ua in u_attrs:
+                    for val in rec.attributes.get(ua) or []:
+                        uniq_checks.append((rec.type_name, ua, str(val), ok))
+            if uniq_checks:
+                store_conflicts = self.store.check_unique_conflicts(uniq_checks)
+                seen_in_batch: dict[tuple[str, str, str], str] = {}
+                next_survivors_u: list[DeltaRecord] = []
+                for rec in survivors:
+                    u_attrs = self._unique_attrs_by_type.get(rec.type_name)
+                    if not u_attrs:
+                        next_survivors_u.append(rec)
+                        continue
+                    ok = rec.key_value or rec.record_id
+                    collision: tuple[str, str, str] | None = None
+                    for ua in u_attrs:
+                        for val in rec.attributes.get(ua) or []:
+                            triple = (rec.type_name, ua, str(val))
+                            if triple in store_conflicts:
+                                collision = (ua, str(val), store_conflicts[triple])
+                                break
+                            prev_ok = seen_in_batch.get(triple)
+                            if prev_ok is not None and prev_ok != ok:
+                                collision = (ua, str(val), prev_ok)
+                                break
+                        if collision is not None:
+                            break
+                    if collision is not None:
+                        ua, sval, existing_ok = collision
+                        tr = TriagedRecord(
+                            record=rec,
+                            disposition=TriageDisposition.REJECT,
+                            reason_code="unique_value_collision",
+                            detail=f"@unique attribute '{ua}' value {sval!r} on '{rec.type_name}' already owned by '{existing_ok}'.",
+                            conflicting_ids=[existing_ok],
+                            replayed_count=int(rec.metadata.get("_replayed_count", 0)),
+                        )
+                        _handle_triage(tr, None)
+                    else:
+                        for ua in u_attrs:
+                            for val in rec.attributes.get(ua) or []:
+                                seen_in_batch[(rec.type_name, ua, str(val))] = ok
+                        next_survivors_u.append(rec)
+                survivors = next_survivors_u
+
+        # P1 Pre-check B: finite plays @card(..hi) upper bounds (persistent store + intra-batch)
+        if survivors and self._plays_max_by_type:
+            plays_pairs_to_fetch: list[tuple[str, str]] = []
+            for rec in survivors:
+                if rec.kind != "relation":
+                    continue
+                for role, pkeys in rec.roles.items():
+                    rr = f"{rec.type_name}:{role}"
+                    for pk in pkeys:
+                        ptype = rec.player_types.get(pk) or known_keys.get(pk)
+                        if ptype and rr in self._plays_max_by_type.get(ptype, {}):
+                            plays_pairs_to_fetch.append((pk, rr))
+            if plays_pairs_to_fetch:
+                persisted_counts = self.store.get_plays_counts(plays_pairs_to_fetch)
+                batch_counts: dict[tuple[str, str], int] = defaultdict(int)
+                gap_card_flag = bool(self.bundle.schema_gap_policy.get("classify_card_upper_as_gap", True))
+                next_survivors_p: list[DeltaRecord] = []
+                for rec in survivors:
+                    if rec.kind != "relation":
+                        next_survivors_p.append(rec)
+                        continue
+                    hit_info: tuple[str, str, str, int, int] | None = None
+                    rec_increments: list[tuple[str, str]] = []
+                    for role, pkeys in rec.roles.items():
+                        rr = f"{rec.type_name}:{role}"
+                        for pk in pkeys:
+                            ptype = rec.player_types.get(pk) or known_keys.get(pk)
+                            if not ptype:
+                                continue
+                            max_hi = self._plays_max_by_type.get(ptype, {}).get(rr)
+                            if max_hi is None:
+                                continue
+                            cur_total = persisted_counts.get((pk, rr), 0) + batch_counts[(pk, rr)]
+                            if cur_total + 1 > max_hi:
+                                hit_info = (pk, ptype, role, cur_total + 1, max_hi)
+                                break
+                            rec_increments.append((pk, rr))
+                        if hit_info is not None:
+                            break
+                    if hit_info is not None:
+                        pk, ptype, role, found_cnt, max_hi = hit_info
+                        p_kind = (self.bundle.types.get(ptype) or {}).get("kind", "entity")
+                        msg = (
+                            f"Player '{pk}' ({ptype}) would play '{rec.type_name}:{role}' "
+                            f"{found_cnt} time(s), exceeding plays @card(..{max_hi})."
+                        )
+                        if gap_card_flag:
+                            prop = SchemaGapProposal(
+                                signature=f"plays_card_upper_exceeded:{ptype}:{rec.type_name}:{role}",
+                                gap_kind="plays_card_upper_exceeded",
+                                target=f"{ptype} plays {rec.type_name}:{role}",
+                                occurrences=1,
+                                sample_record_ids=[rec.record_id],
+                                sample_values=[f"{pk} ({found_cnt}>{max_hi})"],
+                                proposed_tql=f"redefine\n  {p_kind} {ptype} plays {rec.type_name}:{role} @card(0..);",
+                                is_relaxing_or_additive=True,
+                            )
+                            tr = TriagedRecord(
+                                record=rec,
+                                disposition=TriageDisposition.SCHEMA_CHANGE_CANDIDATE,
+                                reason_code="plays_card_upper_exceeded",
+                                detail=msg,
+                                schema_gap_signature=prop.signature,
+                                replayed_count=int(rec.metadata.get("_replayed_count", 0)),
+                            )
+                            _handle_triage(tr, prop)
+                        else:
+                            tr = TriagedRecord(
+                                record=rec,
+                                disposition=TriageDisposition.REJECT,
+                                reason_code="plays_card_upper_exceeded",
+                                detail=msg,
+                                replayed_count=int(rec.metadata.get("_replayed_count", 0)),
+                            )
+                            _handle_triage(tr, None)
+                    else:
+                        for pair_key in rec_increments:
+                            batch_counts[pair_key] += 1
+                        next_survivors_p.append(rec)
+                survivors = next_survivors_p
+
         dag_edges_by_rel: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
         for rec in survivors:
             if rec.kind != "relation":
@@ -1138,13 +1297,36 @@ class DeltaGate:
 
         if newly_accepted_keys:
             self.store.record_known_keys(newly_accepted_keys)
+        new_dag_edges: list[tuple[str, str, str]] = []
+        new_unique_entries: list[tuple[str, str, str, str]] = []
+        plays_inc_counter: dict[tuple[str, str], int] = defaultdict(int)
         for rec in accepted_recs:
+            u_attrs = self._unique_attrs_by_type.get(rec.type_name)
+            if u_attrs:
+                ok = rec.key_value or rec.record_id
+                for ua in u_attrs:
+                    for val in rec.attributes.get(ua) or []:
+                        new_unique_entries.append((rec.type_name, ua, str(val), ok))
             if rec.kind == "relation":
                 for rule in self._acyclic_by_rel.get(rec.type_name, []):
                     rel_key = str(rule["relation"])
                     for u in rec.roles.get(str(rule["from_role"])) or []:
                         for v in rec.roles.get(str(rule["to_role"])) or []:
                             self.dag_index.add_edge(rel_key, u, v)
+                            new_dag_edges.append((rel_key, u, v))
+                if self._plays_max_by_type:
+                    for role, pkeys in rec.roles.items():
+                        rr = f"{rec.type_name}:{role}"
+                        for pk in pkeys:
+                            ptype = rec.player_types.get(pk) or known_keys.get(pk)
+                            if ptype and rr in self._plays_max_by_type.get(ptype, {}):
+                                plays_inc_counter[(pk, rr)] += 1
+        if new_dag_edges:
+            self.store.record_dag_edges(new_dag_edges)
+        if new_unique_entries:
+            self.store.record_unique_values(new_unique_entries)
+        if plays_inc_counter:
+            self.store.increment_plays_counts((pk, rr, cnt) for (pk, rr), cnt in plays_inc_counter.items())
         if accepted_recs:
             self.fetcher.record_committed(accepted_recs)
 

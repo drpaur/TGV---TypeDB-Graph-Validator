@@ -6,6 +6,9 @@
 
 Real-time **continuous-import validator, 5-way issue triage, and actionable resolution reporter** for **TypeDB 3.x (TypeQL 3)** — designed as the slim runtime companion to [`typedb-schema-validator` (TSV)](https://github.com/drpaur/TSV---TypeDB-Schema-Validator).
 
+> **Scope Note — TypeDB Native Loader & Engine Checks vs. TGV:**
+> TypeDB 3.x itself natively enforces types, `@abstract` instantiation, `owns`/`plays`/`relates`, value types, `@values`, `@regex`, `@range`, `@key`, `@unique`, and `@card` at write/commit time. TGV still pre-checks those in **Tier 0** for three practical ingestion reasons: **(1) Batch preservation** (1 bad record won't abort a 200–500 record write transaction, and the batched committer bisects engine-level failures down to the single offending record), **(2) 5-way triage instead of a binary DB error** (separating out-of-order `DEFER` parking + auto-replay and systematic `SCHEMA_CHANGE_CANDIDATE` patch synthesis from hard `REJECT`s), and **(3) offline ETL pre-flight**. Beyond TypeDB's native loader/engine, TGV enforces **cross-attribute & conditional invariants** (`conditional_owns`, `numeric_comparisons`), **instance-level RBox reasoning via Multi-Shot Clingo + `clingexplaid` MUS** (context-scoped mutual exclusion → `QUARANTINE`, irreflexivity, asymmetry), **persistent global arbitrary-length DAG acyclicity** across restarts, and **closed-loop TSV schema patch synthesis**.
+
 ## Two-Pipeline Architecture (TSV → TGV → TSV)
 
 1. **TSV (Design / CI — TBox):** Validates your `.tql` schema (TypeQL 3 grammar, OWL 2 DL/HermiT, Clingo ASP/MUS, Z3 SMT, DFA `@regex`, live Docker) and exports a `schema_hash`-pinned **`policy_bundle.json`**.
@@ -16,11 +19,45 @@ Real-time **continuous-import validator, 5-way issue triage, and actionable reso
 
 | Disposition | Meaning | Automatic Handling / Fix Guidance |
 | :--- | :--- | :--- |
-| **`ACCEPT`** | Valid under TBox, DAG, and RBox rules | Commits to TypeDB, updates DAG index & known keys, triggers auto-replay of waiting records |
+| **`ACCEPT`** | Valid under TBox, DAG, and RBox rules | Commits to TypeDB via batched idempotent `put` (with bisect fallback), persists DAG edges / `@unique` values / `plays` counts, triggers auto-replay of waiting records |
 | **`DEFER`** | Missing referenced entity/relation keys (out-of-order import) | Parked in WAL-mode `SQLiteTriageStore` indexed by `dep_key`; auto-replayed when keys arrive; report lists top blocking keys |
 | **`QUARANTINE`** | Structurally valid, epistemic conflict with existing data | Isolated with conflicting record IDs and decoded `clingexplaid` MUS trace for curation/context qualification |
-| **`SCHEMA_CHANGE_CANDIDATE`** | Systematic TBox gap (unknown `@values`, missing `owns`/`plays`, `@card` upper bound hit) | Deduplicated into ranked `SchemaGapProposal`s + parseable `proposed_schema_patch.tql` + TSV back-check command |
-| **`REJECT`** | Genuinely invalid data (`@regex`, `@range`, value type, mandatory attr/role, irreflexivity, asymmetry, DAG cycle, unresolved at flush) | Dropped with exact `reason_code`, cycle path / MUS trace, and ETL fix action |
+| **`SCHEMA_CHANGE_CANDIDATE`** | Systematic TBox gap (unknown `@values`, missing `owns`/`plays`, `@card` or `plays @card(..hi)` upper bound hit) | Deduplicated into ranked `SchemaGapProposal`s + parseable `proposed_schema_patch.tql` + TSV back-check command |
+| **`REJECT`** | Genuinely invalid data (`@regex`, `@range`, value type, `@unique` collision, mandatory attr/role, conditional `owns`, numeric comparison, irreflexivity, asymmetry, DAG cycle, unresolved at flush) | Dropped with exact `reason_code`, cycle path / MUS trace, and ETL fix action |
+
+## High-Throughput & Persistent Runtime Features (P0 + P1)
+
+- **Batched disjunctive pair `READ` (`TypeDBNeighborhoodFetcher`):** Queries candidate RBox conflicts across live TypeDB using chunked disjunctive `{ $k1 == ...; $k2 == ...; } or ...;` reads (`pair_chunk_size=50`) instead of N+1 per-record queries, tracking `read_tx_count`.
+- **Batched idempotent commits (`commit_accepted_to_typedb`):** Writes accepted records using TypeQL 3 idempotent `put` (or `insert` with `--no-idempotent`) in chunks of `--write-batch-size` (default `200`), automatically bisecting any failing chunk down to the single offending record.
+- **Persistent SQLite state across restarts (`SQLiteTriageStore`):** Persists `dag_edges`, `unique_values`, and `plays_counts` alongside deferred records, enforcing global DAG acyclicity, `@unique` collision checks, and finite `plays @card(..hi)` limits across process restarts.
+- **Multi-core parallel validation (`PartitionedDeltaGate` / `--workers N`):** Deterministic `crc32` anchor-key partitioning across real `ProcessPoolExecutor` OS workers (Stage 1 parallel entities → Stage 2 anchor-partitioned relations with merged `known_keys` and coordinator global persistent DAG check).
+
+## Rendered Sample Report (Biomedical Clinical Example)
+
+See the full, unmodified output generated against real SQLite, Clingo + `clingexplaid`, and back-checked live on **TypeDB `3.14.1`** in **[`docs/SAMPLE_REPORT_BIOMEDICAL.md`](docs/SAMPLE_REPORT_BIOMEDICAL.md)** (source data in [`examples/biomedical_clinical/`](examples/biomedical_clinical/)).
+
+| Metric | Result |
+| :--- | ---: |
+| `ACCEPT` (incl. reified `evidence_link` & auto-replay) | **`18`** |
+| `DEFER` (blocked by missing publication `99999999`) | **`3`** |
+| `QUARANTINE` (`treats` vs. `contraindicated_in` with MUS) | **`2`** |
+| `SCHEMA_CHANGE_CANDIDATE` (3 deduplicated TypeQL 3 proposals) | **`6`** |
+| `REJECT` (`conditional_owns`, 3-hop DAG cycle, `min > max`, `@regex`, `@unique`) | **`5`** |
+| *(Auto-Replayed from SQLite)* | **`1`** |
+| TSV back-check (`--require-additive --require-new-min-zero --live` TypeDB `3.14.1`) | **`0` errors (`PASS`)** |
+
+Reproduce it directly:
+
+```bash
+tgv-validator \
+  --policy-bundle examples/biomedical_clinical/policy_bundle.json \
+  --ingest-jsonl examples/biomedical_clinical/ingest_stream.jsonl \
+  --triage-db triage_demo.sqlite \
+  --batch-size 12 \
+  --schema-hint examples/biomedical_clinical/01_schema.tql \
+  --format markdown -o docs/SAMPLE_REPORT_BIOMEDICAL.md \
+  --export-dir examples/biomedical_clinical/out
+```
 
 ## Quick Start
 

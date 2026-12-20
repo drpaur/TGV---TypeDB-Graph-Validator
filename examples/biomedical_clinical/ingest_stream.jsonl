@@ -1,0 +1,34 @@
+{"id": "ev_early_1", "kind": "relation", "type": "evidence_link", "attrs": {"edge_id": "EV_001"}, "roles": {"supported_claim": "CLM_TREATS_2", "source": "12345678"}}
+{"id": "d_fluox", "kind": "entity", "type": "drug", "attrs": {"entity_id": "DRUG_01", "label": "Fluoxetine", "atc_code": "N06AB03", "cas_number": "54910-89-3"}}
+{"id": "d_lithium", "kind": "entity", "type": "drug", "attrs": {"entity_id": "DRUG_02", "label": "Lithium carbonate", "atc_code": "N05AN01", "cas_number": "554-13-2"}}
+{"id": "d_valproate", "kind": "entity", "type": "drug", "attrs": {"entity_id": "DRUG_03", "label": "Valproic acid", "atc_code": "N03AG01", "cas_number": "99-66-1"}}
+{"id": "c_mdd", "kind": "entity", "type": "condition", "attrs": {"entity_id": "COND_01", "label": "Major depressive disorder", "icd_code": "F32.9"}}
+{"id": "c_bipolar", "kind": "entity", "type": "condition", "attrs": {"entity_id": "COND_02", "label": "Bipolar disorder", "icd_code": "F31.9"}}
+{"id": "c_epilepsy", "kind": "entity", "type": "condition", "attrs": {"entity_id": "COND_03", "label": "Epilepsy", "icd_code": "G40.9"}}
+{"id": "pw_a", "kind": "entity", "type": "pathway", "attrs": {"entity_id": "PW_01", "label": "Serotonin reuptake"}}
+{"id": "pw_b", "kind": "entity", "type": "pathway", "attrs": {"entity_id": "PW_02", "label": "Monoamine signaling"}}
+{"id": "pw_c", "kind": "entity", "type": "pathway", "attrs": {"entity_id": "PW_03", "label": "Synaptic transmission"}}
+{"id": "gene_slc6a4", "kind": "entity", "type": "gene", "attrs": {"entity_id": "GENE_01", "label": "SLC6A4"}}
+{"id": "gene_gsk3b", "kind": "entity", "type": "gene", "attrs": {"entity_id": "GENE_02", "label": "GSK3B"}}
+{"id": "pub_1", "kind": "entity", "type": "publication", "attrs": {"pmid": "12345678", "pub_year": 2024}}
+{"id": "clm_treats_1", "kind": "relation", "type": "treats", "attrs": {"edge_id": "CLM_TREATS_1", "population": "adult", "evidence_grade": "curated", "curator_id": "CUR_01", "min_dose_mg": 20, "max_dose_mg": 80, "notes": "Standard oral adult range"}, "roles": {"agent": "DRUG_01", "target": "COND_01"}}
+{"id": "clm_treats_2", "kind": "relation", "type": "treats", "attrs": {"edge_id": "CLM_TREATS_2", "population": "adult", "evidence_grade": "high", "min_dose_mg": 600, "max_dose_mg": 1800}, "roles": {"agent": "DRUG_02", "target": "COND_02"}}
+{"id": "clm_contra_ped", "kind": "relation", "type": "contraindicated_in", "attrs": {"edge_id": "CLM_CONTRA_PED", "population": "pediatric", "evidence_grade": "high"}, "roles": {"agent": "DRUG_01", "target": "COND_01"}}
+{"id": "clm_contra_conflict", "kind": "relation", "type": "contraindicated_in", "attrs": {"edge_id": "CLM_CONTRA_ADULT", "population": "adult", "evidence_grade": "moderate"}, "roles": {"agent": "DRUG_01", "target": "COND_01"}}
+{"id": "pw_ab", "kind": "relation", "type": "pathway_part_of", "attrs": {"edge_id": "PW_E1"}, "roles": {"part": "PW_01", "whole": "PW_02"}}
+{"id": "pw_bc", "kind": "relation", "type": "pathway_part_of", "attrs": {"edge_id": "PW_E2"}, "roles": {"part": "PW_02", "whole": "PW_03"}}
+{"id": "pw_ca_cycle", "kind": "relation", "type": "pathway_part_of", "attrs": {"edge_id": "PW_E3_CYC"}, "roles": {"part": "PW_03", "whole": "PW_01"}}
+{"id": "d_dup_cas", "kind": "entity", "type": "drug", "attrs": {"entity_id": "DRUG_DUP", "label": "Fluoxetine Duplicate", "atc_code": "N06AB03", "cas_number": "54910-89-3"}}
+{"id": "d_bad_atc", "kind": "entity", "type": "drug", "attrs": {"entity_id": "DRUG_BAD_ATC", "label": "Malformed Drug", "atc_code": "bad-atc"}}
+{"id": "clm_bad_dose", "kind": "relation", "type": "treats", "attrs": {"edge_id": "CLM_BAD_DOSE", "population": "adult", "evidence_grade": "high", "min_dose_mg": 500, "max_dose_mg": 100}, "roles": {"agent": "DRUG_03", "target": "COND_03"}}
+{"id": "clm_missing_curator", "kind": "relation", "type": "treats", "attrs": {"edge_id": "CLM_NO_CUR", "population": "adult", "evidence_grade": "curated"}, "roles": {"agent": "DRUG_03", "target": "COND_02"}}
+{"id": "pm_1", "kind": "relation", "type": "primary_mechanism", "attrs": {"edge_id": "PM_01"}, "roles": {"agent": "DRUG_01", "target": "PW_01"}}
+{"id": "pm_2_card_gap", "kind": "relation", "type": "primary_mechanism", "attrs": {"edge_id": "PM_02"}, "roles": {"agent": "DRUG_01", "target": "PW_02"}}
+{"id": "pm_gene_gap_1", "kind": "relation", "type": "primary_mechanism", "attrs": {"edge_id": "PM_G1"}, "roles": {"agent": "DRUG_02", "target": "GENE_02"}}
+{"id": "pm_gene_gap_2", "kind": "relation", "type": "primary_mechanism", "attrs": {"edge_id": "PM_G2"}, "roles": {"agent": "DRUG_03", "target": "GENE_01"}}
+{"id": "clm_neonatal_1", "kind": "relation", "type": "treats", "attrs": {"edge_id": "CLM_NEO_1", "population": "neonatal", "evidence_grade": "low"}, "roles": {"agent": "DRUG_01", "target": "COND_01"}}
+{"id": "clm_neonatal_2", "kind": "relation", "type": "treats", "attrs": {"edge_id": "CLM_NEO_2", "population": "neonatal", "evidence_grade": "low"}, "roles": {"agent": "DRUG_02", "target": "COND_02"}}
+{"id": "clm_neonatal_3", "kind": "relation", "type": "contraindicated_in", "attrs": {"edge_id": "CLM_NEO_3", "population": "neonatal", "evidence_grade": "moderate"}, "roles": {"agent": "DRUG_03", "target": "COND_03"}}
+{"id": "ev_orphan_1", "kind": "relation", "type": "evidence_link", "attrs": {"edge_id": "EV_O1"}, "roles": {"supported_claim": "CLM_TREATS_2", "source": "99999999"}}
+{"id": "ev_orphan_2", "kind": "relation", "type": "evidence_link", "attrs": {"edge_id": "EV_O2"}, "roles": {"supported_claim": "CLM_CONTRA_PED", "source": "99999999"}}
+{"id": "ev_orphan_3", "kind": "relation", "type": "evidence_link", "attrs": {"edge_id": "EV_O3"}, "roles": {"supported_claim": "CLM_TREATS_2", "source": "99999999"}}

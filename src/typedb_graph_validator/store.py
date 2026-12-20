@@ -23,6 +23,12 @@ class TriageStore(Protocol):
 
     def record_known_keys(self, entries: Iterable[tuple[str, str]]) -> None: ...
     def has_known_keys(self, keys: Iterable[str]) -> dict[str, str]: ...
+    def record_dag_edges(self, edges: Iterable[tuple[str, str, str]]) -> None: ...
+    def load_dag_edges(self) -> list[tuple[str, str, str]]: ...
+    def check_unique_conflicts(self, checks: Iterable[tuple[str, str, str, str]]) -> dict[tuple[str, str, str], str]: ...
+    def record_unique_values(self, entries: Iterable[tuple[str, str, str, str]]) -> None: ...
+    def get_plays_counts(self, pairs: Iterable[tuple[str, str]]) -> dict[tuple[str, str], int]: ...
+    def increment_plays_counts(self, increments: Iterable[tuple[str, str, int]]) -> None: ...
     def park_deferred(self, triaged: TriagedRecord) -> None: ...
     def pop_ready_for_keys(self, available_keys: Iterable[str]) -> list[DeltaRecord]: ...
     def flush_expired_deferred(self, reason: str = "unresolved_dependency_at_flush") -> list[TriagedRecord]: ...
@@ -92,6 +98,9 @@ class InMemoryTriageStore:
 
     def __init__(self) -> None:
         self._known_keys: dict[str, str] = {}
+        self._dag_edges: set[tuple[str, str, str]] = set()
+        self._unique_values: dict[tuple[str, str, str], str] = {}
+        self._plays_counts: dict[tuple[str, str], int] = {}
         self._deferred: dict[str, TriagedRecord] = {}
         self._deps_to_rec: dict[str, set[str]] = {}
         self._rec_to_deps: dict[str, set[str]] = {}
@@ -106,6 +115,39 @@ class InMemoryTriageStore:
 
     def has_known_keys(self, keys: Iterable[str]) -> dict[str, str]:
         return {k: self._known_keys[k] for k in keys if k in self._known_keys}
+
+    def record_dag_edges(self, edges: Iterable[tuple[str, str, str]]) -> None:
+        for e in edges:
+            self._dag_edges.add((str(e[0]), str(e[1]), str(e[2])))
+
+    def load_dag_edges(self) -> list[tuple[str, str, str]]:
+        return sorted(self._dag_edges)
+
+    def check_unique_conflicts(self, checks: Iterable[tuple[str, str, str, str]]) -> dict[tuple[str, str, str], str]:
+        conflicts: dict[tuple[str, str, str], str] = {}
+        for otype, attr, val, owner_key in checks:
+            k = (str(otype), str(attr), str(val))
+            existing = self._unique_values.get(k)
+            if existing is not None and existing != owner_key:
+                conflicts[k] = existing
+        return conflicts
+
+    def record_unique_values(self, entries: Iterable[tuple[str, str, str, str]]) -> None:
+        for otype, attr, val, owner_key in entries:
+            self._unique_values[(str(otype), str(attr), str(val))] = str(owner_key)
+
+    def get_plays_counts(self, pairs: Iterable[tuple[str, str]]) -> dict[tuple[str, str], int]:
+        out: dict[tuple[str, str], int] = {}
+        for pk, rr in pairs:
+            k = (str(pk), str(rr))
+            if k in self._plays_counts:
+                out[k] = self._plays_counts[k]
+        return out
+
+    def increment_plays_counts(self, increments: Iterable[tuple[str, str, int]]) -> None:
+        for pk, rr, delta in increments:
+            k = (str(pk), str(rr))
+            self._plays_counts[k] = self._plays_counts.get(k, 0) + int(delta)
 
     def park_deferred(self, triaged: TriagedRecord) -> None:
         rid = triaged.record.record_id
@@ -205,6 +247,9 @@ class InMemoryTriageStore:
     def counts(self) -> dict[str, int]:
         return {
             "known_keys": len(self._known_keys),
+            "dag_edges": len(self._dag_edges),
+            "unique_values": len(self._unique_values),
+            "plays_counts": len(self._plays_counts),
             "deferred": len(self._deferred),
             "quarantined": len(self._quarantined),
             "schema_candidates": len(self._schema_candidates),
@@ -242,6 +287,25 @@ class SQLiteTriageStore:
             CREATE TABLE IF NOT EXISTS known_keys (
                 key_val TEXT PRIMARY KEY,
                 type_name TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS dag_edges (
+                relation TEXT NOT NULL,
+                src TEXT NOT NULL,
+                dst TEXT NOT NULL,
+                PRIMARY KEY (relation, src, dst)
+            );
+            CREATE TABLE IF NOT EXISTS unique_values (
+                owner_type TEXT NOT NULL,
+                attr_name TEXT NOT NULL,
+                attr_val TEXT NOT NULL,
+                owner_key TEXT NOT NULL,
+                PRIMARY KEY (owner_type, attr_name, attr_val)
+            );
+            CREATE TABLE IF NOT EXISTS plays_counts (
+                player_key TEXT NOT NULL,
+                rel_role TEXT NOT NULL,
+                count INTEGER NOT NULL,
+                PRIMARY KEY (player_key, rel_role)
             );
             CREATE TABLE IF NOT EXISTS deferred_records (
                 record_id TEXT PRIMARY KEY,
@@ -310,6 +374,67 @@ class SQLiteTriageStore:
             for kv, tn in cur.fetchall():
                 found[kv] = tn
         return found
+
+    def record_dag_edges(self, edges: Iterable[tuple[str, str, str]]) -> None:
+        rows = [(str(r), str(s), str(d)) for r, s, d in edges]
+        if not rows:
+            return
+        self._conn.executemany(
+            "INSERT OR IGNORE INTO dag_edges (relation, src, dst) VALUES (?, ?, ?)",
+            rows,
+        )
+        self._conn.commit()
+
+    def load_dag_edges(self) -> list[tuple[str, str, str]]:
+        cur = self._conn.execute("SELECT relation, src, dst FROM dag_edges ORDER BY relation, src, dst")
+        return [(str(r[0]), str(r[1]), str(r[2])) for r in cur.fetchall()]
+
+    def check_unique_conflicts(self, checks: Iterable[tuple[str, str, str, str]]) -> dict[tuple[str, str, str], str]:
+        items = list(checks)
+        conflicts: dict[tuple[str, str, str], str] = {}
+        for otype, attr, val, owner_key in items:
+            row = self._conn.execute(
+                "SELECT owner_key FROM unique_values WHERE owner_type = ? AND attr_name = ? AND attr_val = ?",
+                (str(otype), str(attr), str(val)),
+            ).fetchone()
+            if row is not None and str(row[0]) != str(owner_key):
+                conflicts[(str(otype), str(attr), str(val))] = str(row[0])
+        return conflicts
+
+    def record_unique_values(self, entries: Iterable[tuple[str, str, str, str]]) -> None:
+        rows = [(str(t), str(a), str(v), str(ok)) for t, a, v, ok in entries]
+        if not rows:
+            return
+        self._conn.executemany(
+            "INSERT OR REPLACE INTO unique_values (owner_type, attr_name, attr_val, owner_key) VALUES (?, ?, ?, ?)",
+            rows,
+        )
+        self._conn.commit()
+
+    def get_plays_counts(self, pairs: Iterable[tuple[str, str]]) -> dict[tuple[str, str], int]:
+        uniq = list({(str(pk), str(rr)) for pk, rr in pairs})
+        found: dict[tuple[str, str], int] = {}
+        for pk, rr in uniq:
+            row = self._conn.execute(
+                "SELECT count FROM plays_counts WHERE player_key = ? AND rel_role = ?",
+                (pk, rr),
+            ).fetchone()
+            if row is not None:
+                found[(pk, rr)] = int(row[0])
+        return found
+
+    def increment_plays_counts(self, increments: Iterable[tuple[str, str, int]]) -> None:
+        rows = [(str(pk), str(rr), int(d)) for pk, rr, d in increments if int(d) != 0]
+        if not rows:
+            return
+        self._conn.executemany(
+            """
+            INSERT INTO plays_counts (player_key, rel_role, count) VALUES (?, ?, ?)
+            ON CONFLICT(player_key, rel_role) DO UPDATE SET count = count + excluded.count
+            """,
+            rows,
+        )
+        self._conn.commit()
 
     def park_deferred(self, triaged: TriagedRecord) -> None:
         rid = triaged.record.record_id
@@ -533,6 +658,9 @@ class SQLiteTriageStore:
 
         return {
             "known_keys": _cnt("known_keys"),
+            "dag_edges": _cnt("dag_edges"),
+            "unique_values": _cnt("unique_values"),
+            "plays_counts": _cnt("plays_counts"),
             "deferred": _cnt("deferred_records"),
             "quarantined": _cnt("quarantined_records"),
             "schema_candidates": _cnt("schema_candidates"),
