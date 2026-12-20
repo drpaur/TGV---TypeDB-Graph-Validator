@@ -56,7 +56,7 @@ def _worker_run_shard(payload: dict[str, Any]) -> dict[str, Any]:
         if payload.get("disable_local_dag"):
             bundle.rbox_rules = dict(bundle.rbox_rules)
             bundle.rbox_rules["acyclic_relations"] = []
-        gate = DeltaGate(bundle, store=store, fetcher=fetcher)
+        gate = DeltaGate(bundle, store=store, fetcher=fetcher, read_only=bool(payload.get("read_only", False)))
         verdict = gate.validate_batch(DeltaBatch(batch_id=batch_id, records=records))
         return {
             "accepted": [t.to_dict() for t in verdict.accepted],
@@ -101,9 +101,11 @@ class PartitionedDeltaGate:
         *,
         workers: int = 2,
         triage_dir: str | Path | None = None,
+        read_only: bool = False,
     ) -> None:
         self.bundle = bundle
         self.workers = max(1, int(workers))
+        self.read_only = bool(read_only)
         self.triage_dir = Path(triage_dir) if triage_dir is not None else None
         if self.triage_dir is not None:
             self.triage_dir.mkdir(parents=True, exist_ok=True)
@@ -112,9 +114,13 @@ class PartitionedDeltaGate:
             if self.triage_dir is not None
             else InMemoryTriageStore()
         )
+        og = bundle.owl_import_guards or bundle.rbox_rules.get("owl_import_guards") or {}
+        self._allow_reflexive_rels: frozenset[str] = frozenset(
+            str(r) for r in (og.get("allow_reflexive_relations") or ())
+        )
         self._dag_index = IncrementalDAGIndex()
         for rel, src, dst in self._coord_store.load_dag_edges():
-            self._dag_index.add_edge(rel, src, dst)
+            self._dag_index.add_edge(rel, src, dst, allow_reflexive=(rel in self._allow_reflexive_rels))
         self._known_keys: dict[str, str] = {}
         self._proposals: dict[str, SchemaGapProposal] = {}
         self._blocking_counter: Counter[str] = Counter()
@@ -195,6 +201,7 @@ class PartitionedDeltaGate:
                             "known_keys": self._known_keys,
                             "shard_db": _shard_db(sid),
                             "disable_local_dag": True,
+                            "read_only": self.read_only,
                         },
                     )
                     for sid, recs in sorted(ent_shards.items())
@@ -228,6 +235,7 @@ class PartitionedDeltaGate:
                             "known_keys": self._known_keys,
                             "shard_db": _shard_db(sid),
                             "disable_local_dag": True,
+                            "read_only": self.read_only,
                         },
                     )
                     for sid, recs in sorted(rel_shards.items())
@@ -256,7 +264,8 @@ class PartitionedDeltaGate:
 
             cyclic_ids: dict[str, tuple[str, list[str]]] = {}
             for rk, edges in dag_edges_by_rel.items():
-                for bad_id, path in self._dag_index.check_batch(rk, edges).items():
+                allow_ref = rk in self._allow_reflexive_rels
+                for bad_id, path in self._dag_index.check_batch(rk, edges, allow_reflexive=allow_ref).items():
                     cyclic_ids[bad_id] = (rk, path)
 
             new_dag_edges: list[tuple[str, str, str]] = []
@@ -278,9 +287,12 @@ class PartitionedDeltaGate:
                     verdict.accepted.append(tr)
                     for rule in self._acyclic_by_rel.get(rec.type_name, []):
                         rk = str(rule["relation"])
+                        allow_ref = bool(rule.get("allow_reflexive", False)) or (rk in self._allow_reflexive_rels)
                         for u in rec.roles.get(str(rule["from_role"])) or []:
                             for v in rec.roles.get(str(rule["to_role"])) or []:
-                                self._dag_index.add_edge(rk, u, v)
+                                if allow_ref and u == v:
+                                    continue
+                                self._dag_index.add_edge(rk, u, v, allow_reflexive=allow_ref)
                                 new_dag_edges.append((rk, u, v))
             if new_dag_edges:
                 self._coord_store.record_dag_edges(new_dag_edges)
@@ -288,6 +300,7 @@ class PartitionedDeltaGate:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         verdict.stats = {
             "workers": self.workers,
+            "read_only": self.read_only,
             "input_records": len(batch.records),
             "elapsed_ms": round(elapsed_ms, 2),
             "edges_per_sec": round(len(batch.records) / max(elapsed_ms / 1000.0, 1e-6), 1),

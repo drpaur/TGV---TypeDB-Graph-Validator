@@ -98,6 +98,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Fetch rule-scoped neighbors from and commit accepted records to a live TypeDB 3.x database.",
     )
     parser.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Audit-only mode: forbid --commit-live, disable auto-replay, and emit verdicts/counts/patch templates only.",
+    )
+    parser.add_argument(
         "--verify-live-schema",
         action="store_true",
         help="Check the live TypeDB 3.x catalog to confirm every bundle type exists before importing.",
@@ -161,6 +166,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     store = None
     driver = None
     try:
+        if args.read_only and args.commit_live:
+            raise ValueError("Cannot combine --read-only with --commit-live.")
         bundle = load_policy_bundle(args.policy_bundle)
         if args.commit_live or args.verify_live_schema:
             validate_port(args.port)
@@ -203,7 +210,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             from typedb_graph_validator.reporting import GraphValidationReport, build_resolution_playbook
 
             t_dir = Path(args.triage_db).with_suffix(".shards") if args.triage_db else None
-            pgate = PartitionedDeltaGate(bundle, workers=args.workers, triage_dir=t_dir)
+            pgate = PartitionedDeltaGate(bundle, workers=args.workers, triage_dir=t_dir, read_only=bool(args.read_only))
             try:
                 batches = iter_jsonl_batches(args.ingest_jsonl, batch_size=args.batch_size)
                 agg = GateVerdict(batch_id="all", schema_hash=bundle.schema_hash)
@@ -248,6 +255,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 missing_live_types=missing_types,
                 commit_live_callback=commit_cb,
                 schema_hint=args.schema_hint,
+                read_only=bool(args.read_only),
             )
             if commit_stats:
                 report.verdict.stats.update(commit_stats)

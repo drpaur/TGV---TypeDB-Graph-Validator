@@ -46,6 +46,7 @@ _REJECT_ACTION_MAP: dict[str, str] = {
     "disjoint_class_violation": "Resolve the conflicting class assertions so the same instance/concept is not assigned to mutually disjoint OWL classes.",
     "never_in_taxon_violation": "Remove the conflicting `in_taxon` assertion (or the erroneous `is_a` / `part_of` link propagating the taxon exclusion).",
     "flattened_equivalence_loss": "Preserve `owl:equivalentClass` conjunctions as an n-ary `logical_definition` (`definition_kind='necessary_and_sufficient'`) instead of flattening them into `necessary_only` `subClassOf` edges.",
+    "unsupported_owl_axiom_form": "Under `strict_unknown_owl_forms=True`, this OWL axiom form is outside the configured guards. Extend your importer/guards or explicitly allowlist the form in `allowed_owl_forms`.",
 }
 
 
