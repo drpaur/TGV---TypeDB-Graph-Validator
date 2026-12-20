@@ -163,3 +163,9 @@ verdict = gate.validate_batch(DeltaBatch("b1", [DeltaRecord.from_dict({...})]))
 pytest -v
 pytest -v -m "not live"
 ```
+
+## Contributors
+
+- **Robert Paur** — Author, Architecture & Domain Design
+- **Gemini (Google DeepMind / Antigravity)** — AI Engineering, Implementation & Verification
+- **Claude (Anthropic)** — AI Architecture Review & Formal Design Feedback
