@@ -3,8 +3,11 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![TypeDB 3.x / TypeQL 3](https://img.shields.io/badge/TypeDB-3.x%20%7C%20TypeQL%203-blueviolet.svg)](https://typedb.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Status: Active Development (Alpha)](https://img.shields.io/badge/Status-Active%20Development%20(Alpha)-orange.svg)](#two-pipeline-architecture-tsv--tgv--tsv)
 
 Real-time **continuous-import validator, 5-way issue triage, and actionable resolution reporter** for **TypeDB 3.x (TypeQL 3)** — designed as the slim runtime companion to [`typedb-schema-validator` (TSV)](https://github.com/drpaur/TSV---TypeDB-Schema-Validator).
+
+![TypeDB Graph Validator (TGV) Pipeline](docs/tgv_pipeline.png)
 
 > **Scope Note — TypeDB 3.x Native Checks & `typedb loader` vs. TGV:**
 > TypeDB 3.x itself natively enforces types, `@abstract` instantiation, `owns`/`plays`/`relates`, value types, `@values`, `@regex`, `@range`, `@key`, `@unique`, and `@card` at write/commit time. TypeDB's official **`typedb loader`** also provides `--batch-rows` (default `1000`), `--parallel-batches`, resumable `checkpoint.json`, and `rejects.csv` / `rejects.log`.
