@@ -98,6 +98,7 @@ class InMemoryTriageStore:
 
     def __init__(self) -> None:
         self._known_keys: dict[str, str] = {}
+        self._key_payload_hashes: dict[str, str] = {}
         self._dag_edges: set[tuple[str, str, str]] = set()
         self._unique_values: dict[tuple[str, str, str], str] = {}
         self._plays_counts: dict[tuple[str, str], int] = {}
@@ -115,6 +116,21 @@ class InMemoryTriageStore:
 
     def has_known_keys(self, keys: Iterable[str]) -> dict[str, str]:
         return {k: self._known_keys[k] for k in keys if k in self._known_keys}
+
+    def get_key_payload_hashes(self, keys: Iterable[str]) -> dict[str, str]:
+        return {k: self._key_payload_hashes[k] for k in keys if k in self._key_payload_hashes}
+
+    def record_key_payload_hashes(self, entries: Iterable[tuple[str, str]]) -> None:
+        for k, h in entries:
+            self._key_payload_hashes[str(k)] = str(h)
+
+    def record_known_keys_and_hashes(
+        self,
+        keys: Iterable[tuple[str, str]],
+        key_hashes: Iterable[tuple[str, str]],
+    ) -> None:
+        self.record_known_keys(keys)
+        self.record_key_payload_hashes(key_hashes)
 
     def record_dag_edges(self, edges: Iterable[tuple[str, str, str]]) -> None:
         for e in edges:
@@ -270,23 +286,105 @@ class InMemoryTriageStore:
         return None
 
 
-class SQLiteTriageStore:
-    """Crash-safe WAL-mode SQLite ``TriageStore`` indexed by missing dependency keys."""
+def _hydrate_overlay_from_conn(conn: sqlite3.Connection, overlay: InMemoryTriageStore) -> None:
+    """Populate an in-memory overlay from an open SQLite connection using SELECTs only."""
+    tables = {
+        str(r[0])
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    if "known_keys" in tables:
+        overlay.record_known_keys(conn.execute("SELECT key_val, type_name FROM known_keys").fetchall())
+    if "key_payload_hashes" in tables:
+        overlay.record_key_payload_hashes(
+            conn.execute("SELECT key_val, payload_hash FROM key_payload_hashes").fetchall()
+        )
+    if "dag_edges" in tables:
+        overlay.record_dag_edges(conn.execute("SELECT relation, src, dst FROM dag_edges").fetchall())
+    if "unique_values" in tables:
+        overlay.record_unique_values(
+            conn.execute("SELECT owner_type, attr_name, attr_val, owner_key FROM unique_values").fetchall()
+        )
+    if "plays_counts" in tables:
+        overlay.increment_plays_counts(
+            conn.execute("SELECT player_key, rel_role, count FROM plays_counts").fetchall()
+        )
+    if "deferred_records" in tables and "deferred_deps" in tables:
+        deps_by_rec: dict[str, list[str]] = {}
+        for dep_k, rid in conn.execute("SELECT dep_key, record_id FROM deferred_deps").fetchall():
+            deps_by_rec.setdefault(str(rid), []).append(str(dep_k))
+        for rid, rjson, rcode, detail, rcnt in conn.execute(
+            "SELECT record_id, record_json, reason_code, detail, replayed_count FROM deferred_records"
+        ).fetchall():
+            rec = DeltaRecord.from_dict(json.loads(rjson))
+            overlay.park_deferred(
+                TriagedRecord(
+                    record=rec,
+                    disposition=TriageDisposition.DEFER,
+                    reason_code=str(rcode),
+                    detail=str(detail),
+                    missing_deps=deps_by_rec.get(str(rid), []),
+                    replayed_count=int(rcnt),
+                )
+            )
 
-    def __init__(self, path: str | Path) -> None:
+
+class SQLiteTriageStore:
+    """Crash-safe WAL-mode SQLite ``TriageStore`` indexed by missing dependency keys.
+
+    When ``read_only=True``, an existing SQLite file is opened strictly with
+    ``mode=ro`` (plus ``immutable=1`` when no non-empty ``-wal`` sidecar exists)
+    to hydrate an in-memory overlay and closed immediately;
+    no directories or bytes are ever written to disk.
+    """
+
+    def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
         self.path = Path(path)
+        self.read_only = bool(read_only)
+        self._overlay: InMemoryTriageStore | None = None
+        self._conn: sqlite3.Connection | None = None
+        if self.read_only:
+            self._overlay = InMemoryTriageStore()
+            if self.path.exists():
+                self._hydrate_overlay_readonly()
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.path))
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._init_schema()
 
+    def _hydrate_overlay_readonly(self) -> None:
+        assert self._overlay is not None
+        wal_path = Path(f"{self.path}-wal")
+        has_wal = wal_path.exists() and wal_path.stat().st_size > 0
+        query = "mode=ro" if has_wal else "mode=ro&immutable=1"
+        uri = f"{self.path.resolve().as_uri()}?{query}"
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            _hydrate_overlay_from_conn(conn, self._overlay)
+        finally:
+            conn.close()
+
+    def to_readonly_overlay(self) -> InMemoryTriageStore:
+        """Return an in-memory overlay hydrated via SELECTs only, guaranteeing zero disk writes."""
+        if self._overlay is not None:
+            return self._overlay
+        overlay = InMemoryTriageStore()
+        if self._conn is not None:
+            _hydrate_overlay_from_conn(self._conn, overlay)
+        return overlay
+
     def _init_schema(self) -> None:
+        assert self._conn is not None
         self._conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS known_keys (
                 key_val TEXT PRIMARY KEY,
                 type_name TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS key_payload_hashes (
+                key_val TEXT PRIMARY KEY,
+                payload_hash TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS dag_edges (
                 relation TEXT NOT NULL,
@@ -352,9 +450,13 @@ class SQLiteTriageStore:
         self._conn.commit()
 
     def record_known_keys(self, entries: Iterable[tuple[str, str]]) -> None:
+        if self._overlay is not None:
+            self._overlay.record_known_keys(entries)
+            return
         rows = list(entries)
         if not rows:
             return
+        assert self._conn is not None
         self._conn.executemany(
             "INSERT OR REPLACE INTO known_keys (key_val, type_name) VALUES (?, ?)",
             rows,
@@ -362,8 +464,11 @@ class SQLiteTriageStore:
         self._conn.commit()
 
     def has_known_keys(self, keys: Iterable[str]) -> dict[str, str]:
+        if self._overlay is not None:
+            return self._overlay.has_known_keys(keys)
         unique_keys = list({str(k) for k in keys})
         found: dict[str, str] = {}
+        assert self._conn is not None
         for i in range(0, len(unique_keys), _SQLITE_IN_CHUNK):
             chunk = unique_keys[i : i + _SQLITE_IN_CHUNK]
             ph = ",".join("?" for _ in chunk)
@@ -375,10 +480,70 @@ class SQLiteTriageStore:
                 found[kv] = tn
         return found
 
+    def get_key_payload_hashes(self, keys: Iterable[str]) -> dict[str, str]:
+        if self._overlay is not None:
+            return self._overlay.get_key_payload_hashes(keys)
+        unique_keys = list({str(k) for k in keys})
+        found: dict[str, str] = {}
+        assert self._conn is not None
+        for i in range(0, len(unique_keys), _SQLITE_IN_CHUNK):
+            chunk = unique_keys[i : i + _SQLITE_IN_CHUNK]
+            ph = ",".join("?" for _ in chunk)
+            cur = self._conn.execute(
+                f"SELECT key_val, payload_hash FROM key_payload_hashes WHERE key_val IN ({ph})",
+                chunk,
+            )
+            for kv, phash in cur.fetchall():
+                found[str(kv)] = str(phash)
+        return found
+
+    def record_key_payload_hashes(self, entries: Iterable[tuple[str, str]]) -> None:
+        if self._overlay is not None:
+            self._overlay.record_key_payload_hashes(entries)
+            return
+        rows = [(str(k), str(h)) for k, h in entries]
+        if not rows:
+            return
+        assert self._conn is not None
+        self._conn.executemany(
+            "INSERT OR IGNORE INTO key_payload_hashes (key_val, payload_hash) VALUES (?, ?)",
+            rows,
+        )
+        self._conn.commit()
+
+    def record_known_keys_and_hashes(
+        self,
+        keys: Iterable[tuple[str, str]],
+        key_hashes: Iterable[tuple[str, str]],
+    ) -> None:
+        if self._overlay is not None:
+            self._overlay.record_known_keys_and_hashes(keys, key_hashes)
+            return
+        k_rows = list(keys)
+        h_rows = [(str(k), str(h)) for k, h in key_hashes]
+        if not k_rows and not h_rows:
+            return
+        assert self._conn is not None
+        if k_rows:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO known_keys (key_val, type_name) VALUES (?, ?)",
+                k_rows,
+            )
+        if h_rows:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO key_payload_hashes (key_val, payload_hash) VALUES (?, ?)",
+                h_rows,
+            )
+        self._conn.commit()
+
     def record_dag_edges(self, edges: Iterable[tuple[str, str, str]]) -> None:
+        if self._overlay is not None:
+            self._overlay.record_dag_edges(edges)
+            return
         rows = [(str(r), str(s), str(d)) for r, s, d in edges]
         if not rows:
             return
+        assert self._conn is not None
         self._conn.executemany(
             "INSERT OR IGNORE INTO dag_edges (relation, src, dst) VALUES (?, ?, ?)",
             rows,
@@ -386,12 +551,18 @@ class SQLiteTriageStore:
         self._conn.commit()
 
     def load_dag_edges(self) -> list[tuple[str, str, str]]:
+        if self._overlay is not None:
+            return self._overlay.load_dag_edges()
+        assert self._conn is not None
         cur = self._conn.execute("SELECT relation, src, dst FROM dag_edges ORDER BY relation, src, dst")
         return [(str(r[0]), str(r[1]), str(r[2])) for r in cur.fetchall()]
 
     def check_unique_conflicts(self, checks: Iterable[tuple[str, str, str, str]]) -> dict[tuple[str, str, str], str]:
+        if self._overlay is not None:
+            return self._overlay.check_unique_conflicts(checks)
         items = list(checks)
         conflicts: dict[tuple[str, str, str], str] = {}
+        assert self._conn is not None
         for otype, attr, val, owner_key in items:
             row = self._conn.execute(
                 "SELECT owner_key FROM unique_values WHERE owner_type = ? AND attr_name = ? AND attr_val = ?",
@@ -402,9 +573,13 @@ class SQLiteTriageStore:
         return conflicts
 
     def record_unique_values(self, entries: Iterable[tuple[str, str, str, str]]) -> None:
+        if self._overlay is not None:
+            self._overlay.record_unique_values(entries)
+            return
         rows = [(str(t), str(a), str(v), str(ok)) for t, a, v, ok in entries]
         if not rows:
             return
+        assert self._conn is not None
         self._conn.executemany(
             "INSERT OR REPLACE INTO unique_values (owner_type, attr_name, attr_val, owner_key) VALUES (?, ?, ?, ?)",
             rows,
@@ -412,8 +587,11 @@ class SQLiteTriageStore:
         self._conn.commit()
 
     def get_plays_counts(self, pairs: Iterable[tuple[str, str]]) -> dict[tuple[str, str], int]:
+        if self._overlay is not None:
+            return self._overlay.get_plays_counts(pairs)
         uniq = list({(str(pk), str(rr)) for pk, rr in pairs})
         found: dict[tuple[str, str], int] = {}
+        assert self._conn is not None
         for pk, rr in uniq:
             row = self._conn.execute(
                 "SELECT count FROM plays_counts WHERE player_key = ? AND rel_role = ?",
@@ -424,9 +602,13 @@ class SQLiteTriageStore:
         return found
 
     def increment_plays_counts(self, increments: Iterable[tuple[str, str, int]]) -> None:
+        if self._overlay is not None:
+            self._overlay.increment_plays_counts(increments)
+            return
         rows = [(str(pk), str(rr), int(d)) for pk, rr, d in increments if int(d) != 0]
         if not rows:
             return
+        assert self._conn is not None
         self._conn.executemany(
             """
             INSERT INTO plays_counts (player_key, rel_role, count) VALUES (?, ?, ?)
@@ -437,6 +619,10 @@ class SQLiteTriageStore:
         self._conn.commit()
 
     def park_deferred(self, triaged: TriagedRecord) -> None:
+        if self._overlay is not None:
+            self._overlay.park_deferred(triaged)
+            return
+        assert self._conn is not None
         rid = triaged.record.record_id
         known = self.has_known_keys(triaged.missing_deps)
         rem_deps = sorted({d for d in triaged.missing_deps if d not in known})
@@ -463,6 +649,9 @@ class SQLiteTriageStore:
         self._conn.commit()
 
     def pop_ready_for_keys(self, available_keys: Iterable[str]) -> list[DeltaRecord]:
+        if self._overlay is not None:
+            return self._overlay.pop_ready_for_keys(available_keys)
+        assert self._conn is not None
         avail = list({str(k) for k in available_keys})
         if not avail:
             return []
@@ -514,6 +703,9 @@ class SQLiteTriageStore:
         return ready_records
 
     def top_blocking_dependencies(self, limit: int = 20) -> list[tuple[str, int]]:
+        if self._overlay is not None:
+            return self._overlay.top_blocking_dependencies(limit=limit)
+        assert self._conn is not None
         cur = self._conn.execute(
             """
             SELECT dep_key, COUNT(DISTINCT record_id) AS cnt
@@ -527,6 +719,9 @@ class SQLiteTriageStore:
         return [(str(r[0]), int(r[1])) for r in cur.fetchall()]
 
     def flush_expired_deferred(self, reason: str = "unresolved_dependency_at_flush") -> list[TriagedRecord]:
+        if self._overlay is not None:
+            return self._overlay.flush_expired_deferred(reason=reason)
+        assert self._conn is not None
         cur = self._conn.execute(
             "SELECT record_id, record_json, replayed_count FROM deferred_records ORDER BY record_id"
         )
@@ -558,6 +753,10 @@ class SQLiteTriageStore:
         return flushed
 
     def record_quarantined(self, triaged: TriagedRecord) -> None:
+        if self._overlay is not None:
+            self._overlay.record_quarantined(triaged)
+            return
+        assert self._conn is not None
         self._conn.execute(
             "INSERT INTO quarantined_records (record_id, payload_json) VALUES (?, ?)",
             (triaged.record.record_id, json.dumps(triaged.to_dict(), ensure_ascii=False)),
@@ -565,6 +764,10 @@ class SQLiteTriageStore:
         self._conn.commit()
 
     def record_rejected(self, triaged: TriagedRecord) -> None:
+        if self._overlay is not None:
+            self._overlay.record_rejected(triaged)
+            return
+        assert self._conn is not None
         self._conn.execute(
             "INSERT INTO rejected_records (record_id, payload_json) VALUES (?, ?)",
             (triaged.record.record_id, json.dumps(triaged.to_dict(), ensure_ascii=False)),
@@ -572,6 +775,10 @@ class SQLiteTriageStore:
         self._conn.commit()
 
     def record_schema_gap(self, triaged: TriagedRecord, proposal: SchemaGapProposal) -> None:
+        if self._overlay is not None:
+            self._overlay.record_schema_gap(triaged, proposal)
+            return
+        assert self._conn is not None
         self._conn.execute(
             "INSERT INTO schema_candidates (record_id, signature, payload_json) VALUES (?, ?, ?)",
             (
@@ -628,6 +835,9 @@ class SQLiteTriageStore:
         self._conn.commit()
 
     def list_schema_gap_proposals(self, min_occurrences: int = 1) -> list[SchemaGapProposal]:
+        if self._overlay is not None:
+            return self._overlay.list_schema_gap_proposals(min_occurrences=min_occurrences)
+        assert self._conn is not None
         cur = self._conn.execute(
             """
             SELECT signature, gap_kind, target, occurrences, sample_record_ids_json,
@@ -653,7 +863,12 @@ class SQLiteTriageStore:
         ]
 
     def counts(self) -> dict[str, int]:
+        if self._overlay is not None:
+            return self._overlay.counts()
+        assert self._conn is not None
+
         def _cnt(tbl: str) -> int:
+            assert self._conn is not None
             return int(self._conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
 
         return {
@@ -669,6 +884,9 @@ class SQLiteTriageStore:
         }
 
     def export_jsonl(self, out_dir: str | Path, *, min_gap_occurrences: int = 1) -> dict[str, Path]:
+        if self._overlay is not None:
+            return self._overlay.export_jsonl(out_dir, min_gap_occurrences=min_gap_occurrences)
+        assert self._conn is not None
         def_rows = [
             {
                 "record_id": r[0],
@@ -692,4 +910,11 @@ class SQLiteTriageStore:
         )
 
     def close(self) -> None:
-        self._conn.close()
+        if self._conn is not None:
+            if not self.read_only:
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except sqlite3.Error:
+                    pass
+            self._conn.close()
+            self._conn = None

@@ -47,6 +47,9 @@ _REJECT_ACTION_MAP: dict[str, str] = {
     "never_in_taxon_violation": "Remove the conflicting `in_taxon` assertion (or the erroneous `is_a` / `part_of` link propagating the taxon exclusion).",
     "flattened_equivalence_loss": "Preserve `owl:equivalentClass` conjunctions as an n-ary `logical_definition` (`definition_kind='necessary_and_sufficient'`) instead of flattening them into `necessary_only` `subClassOf` edges.",
     "unsupported_owl_axiom_form": "Under `strict_unknown_owl_forms=True`, this OWL axiom form is outside the configured guards. Extend your importer/guards or explicitly allowlist the form in `allowed_owl_forms`.",
+    "owl_strict_unknown_form": "Under `strict_unknown_owl_forms=True`, this OWL axiom form is outside the configured guards. Extend your importer/guards or explicitly allowlist the form in `allowed_owl_forms`.",
+    "forbidden_value_violation": "Replace or filter the prohibited attribute value configured by the `forbidden_values` RBox rule before re-ingesting.",
+    "key_payload_conflict": "An earlier record already owns this `@key` value with different attributes or role players. Exact duplicates are idempotent (`ACCEPT`); conflicting payloads must be deduplicated or assigned a distinct `@key`.",
 }
 
 
@@ -87,8 +90,8 @@ def build_resolution_playbook(
         )
 
     # 2. DEFER (out-of-order / missing dependencies)
-    if verdict.deferred or top_blocking_deps:
-        dep_cnt = len(verdict.deferred)
+    if verdict.total_deferred or top_blocking_deps:
+        dep_cnt = verdict.total_deferred
         evidence = [f"`{dep}` blocks {cnt} record(s)" for dep, cnt in top_blocking_deps[:10]]
         items.append(
             ResolutionItem(
@@ -174,7 +177,7 @@ class GraphValidationReport:
     def overall_status(self) -> str:
         if self.missing_live_types or self.verdict.rejected:
             return "FAIL"
-        if self.verdict.quarantined or self.verdict.schema_candidates or self.verdict.deferred:
+        if self.verdict.quarantined or self.verdict.schema_candidates or self.verdict.total_deferred:
             return "WARN"
         return "PASS"
 
@@ -195,12 +198,12 @@ class GraphValidationReport:
             "overall_status": self.overall_status,
             "counts": {
                 "input_records": int(self.verdict.stats.get("input_records", 0)),
-                "accepted": len(self.verdict.accepted),
-                "deferred": len(self.verdict.deferred),
+                "accepted": self.verdict.total_accepted,
+                "deferred": self.verdict.total_deferred,
                 "quarantined": len(self.verdict.quarantined),
                 "schema_change_candidates": len(self.verdict.schema_candidates),
                 "rejected": len(self.verdict.rejected),
-                "replayed": len(self.verdict.replayed_verdicts),
+                "replayed": self.verdict.total_replayed,
                 "schema_gap_proposals": len(self.proposals),
             },
             "stats": dict(self.verdict.stats),
@@ -232,12 +235,12 @@ def render_markdown(report: GraphValidationReport) -> str:
         "",
         "| Disposition | Count | Meaning |",
         "| :--- | ---: | :--- |",
-        f"| **`ACCEPT`** | {len(v.accepted)} | Valid under TBox, DAG, and RBox rules (ready to commit / committed) |",
-        f"| **`DEFER`** | {len(v.deferred)} | Waiting on missing referenced entity/relation keys (auto-replayed on arrival) |",
+        f"| **`ACCEPT`** | {v.total_accepted} | Valid under TBox, DAG, and RBox rules (ready to commit / committed) |",
+        f"| **`DEFER`** | {v.total_deferred} | Waiting on missing referenced entity/relation keys (auto-replayed on arrival) |",
         f"| **`QUARANTINE`** | {len(v.quarantined)} | Structurally valid, conflicting epistemic assertion requiring review |",
         f"| **`SCHEMA_CHANGE_CANDIDATE`** | {len(v.schema_candidates)} | Systematic gap against current TBox ({len(report.proposals)} deduplicated proposal(s)) |",
         f"| **`REJECT`** | {len(v.rejected)} | Genuinely invalid data, hard RBox/DAG violation, or unresolved at flush |",
-        f"| *(Auto-Replayed)* | {len(v.replayed_verdicts)} | Deferred records automatically re-evaluated after dependencies arrived |",
+        f"| *(Auto-Replayed)* | {v.total_replayed} | Deferred records automatically re-evaluated after dependencies arrived |",
         "",
     ]
 
@@ -285,8 +288,8 @@ def render_markdown(report: GraphValidationReport) -> str:
             "or pass `--flush-deferred` at end-of-ingestion to reject dangling references.",
             "",
         ])
-    elif v.deferred:
-        lines.extend([f"_{len(v.deferred)} record(s) remain deferred._", ""])
+    elif v.total_deferred:
+        lines.extend([f"_{v.total_deferred} record(s) remain deferred._", ""])
     else:
         lines.extend(["_No deferred records waiting on dependencies._", ""])
 

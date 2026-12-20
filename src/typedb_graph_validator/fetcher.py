@@ -41,26 +41,40 @@ class NeighborhoodFetcher(Protocol):
 
 
 class InMemoryNeighborhoodFetcher:
-    """Fast O(1) indexed in-memory DB neighbor lookup for single-process & shard workers."""
+    """Fast O(1) indexed in-memory DB neighbor lookup for single-process & shard workers.
 
-    def __init__(self, initial_records: list[DeltaRecord] | None = None) -> None:
-        self._entities_by_key: dict[str, DeltaRecord] = {}
+    Only retains full ``DeltaRecord`` objects for relation types referenced by active
+    cross-edge rules (when ``rule_rel_types`` is set), avoiding unbounded RAM growth
+    on non-rule bulk relations.
+    """
+
+    def __init__(
+        self,
+        initial_records: list[DeltaRecord] | None = None,
+        *,
+        rule_rel_types: set[str] | None = None,
+    ) -> None:
+        self._key_types: dict[str, str] = {}
+        self._rule_rel_types: set[str] | None = set(rule_rel_types) if rule_rel_types is not None else None
         self._rels_by_id: dict[str, DeltaRecord] = {}
         self._rels_by_pair: dict[tuple[str, str, str, str, str], list[DeltaRecord]] = defaultdict(list)
         if initial_records:
             self.record_committed(initial_records)
 
+    def set_rule_rel_types(self, rel_types: set[str]) -> None:
+        self._rule_rel_types = set(rel_types)
+
     def check_existing_keys(self, keys: set[str]) -> dict[str, str]:
-        return {k: self._entities_by_key[k].type_name for k in keys if k in self._entities_by_key}
+        return {k: self._key_types[k] for k in keys if k in self._key_types}
 
     def record_committed(self, records: list[DeltaRecord]) -> None:
         for rec in records:
-            if rec.kind == "entity" and rec.key_value:
-                self._entities_by_key[rec.key_value] = rec
-            elif rec.kind == "relation":
+            if rec.key_value:
+                self._key_types[rec.key_value] = rec.type_name
+            if rec.kind == "relation":
+                if self._rule_rel_types is not None and rec.type_name not in self._rule_rel_types:
+                    continue
                 self._rels_by_id[rec.record_id] = rec
-                if rec.key_value:
-                    self._entities_by_key[rec.key_value] = rec
                 role_names = sorted(rec.roles.keys())
                 for i in range(len(role_names)):
                     r1 = role_names[i]

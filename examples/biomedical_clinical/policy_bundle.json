@@ -1064,6 +1064,7 @@
         "message": "min_dose_mg must be less than or equal to max_dose_mg."
       }
     ],
+    "forbidden_values": [],
     "asp_rules": ""
   },
   "attribute_projection": {
@@ -1102,5 +1103,10 @@
     "drug": {
       "primary_mechanism:agent": 1
     }
-  }
+  },
+  "owl_import_guards": {
+    "owl_axiom_census": null
+  },
+  "owl_import_guards_unresolved": [],
+  "bundle_warnings": []
 }

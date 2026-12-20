@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
 from collections import defaultdict
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import clingo
 from clingexplaid.preprocessors import AssumptionPreprocessor, FilterSignature
@@ -26,11 +27,58 @@ from typedb_graph_validator.models import (
     TriagedRecord,
 )
 from typedb_graph_validator.reporting import GraphValidationReport, build_resolution_playbook
-from typedb_graph_validator.store import InMemoryTriageStore, TriageStore
+from typedb_graph_validator.store import InMemoryTriageStore, SQLiteTriageStore, TriageStore
 
 
 def _asp_quote(s: str) -> str:
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+_ASP_INTERNED_STR_RE = re.compile(r'\b(?:b_attr|b_has_attr|b_attr_count|b_inst|b_plays|type_anc)\s*\([^)]*"[^"]*"')
+
+_SUPPORTED_OWL_CENSUS_FORMS: frozenset[str] = frozenset(
+    {
+        "equivalent_class_axioms",
+        "disjoint_with_axioms",
+        "all_disjoint_classes",
+        "punned_uris",
+        "inverse_of_axioms",
+        "transitive_properties",
+        "property_chain_axioms",
+    }
+)
+
+
+def _canonical_payload_hash(rec: DeltaRecord) -> str:
+    h = hashlib.blake2b(digest_size=16)
+    h.update(rec.kind.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(rec.type_name.encode("utf-8"))
+    h.update(b"\x01")
+    for k in sorted(rec.attributes):
+        h.update(k.encode("utf-8"))
+        h.update(b"=")
+        vs = rec.attributes[k]
+        if len(vs) == 1:
+            h.update(repr(vs[0]).encode("utf-8"))
+        else:
+            for sv in sorted(repr(x) for x in vs):
+                h.update(sv.encode("utf-8"))
+                h.update(b"\x1f")
+        h.update(b"\x1e")
+    h.update(b"\x02")
+    for r in sorted(rec.roles):
+        h.update(r.encode("utf-8"))
+        h.update(b"=")
+        pks = rec.roles[r]
+        if len(pks) == 1:
+            h.update(str(pks[0]).encode("utf-8"))
+        else:
+            for spk in sorted(str(pk) for pk in pks):
+                h.update(spk.encode("utf-8"))
+                h.update(b"\x1f")
+        h.update(b"\x1e")
+    return h.hexdigest()
 
 
 def _parse_range(range_str: str | None) -> tuple[str | None, str | None]:
@@ -140,6 +188,8 @@ class DeltaGate:
         self.fetcher: NeighborhoodFetcher = fetcher if fetcher is not None else InMemoryNeighborhoodFetcher()
         self.max_replay_depth = max(1, int(max_replay_depth))
         self.read_only = bool(read_only)
+        if self.read_only and isinstance(self.store, SQLiteTriageStore) and not self.store.read_only:
+            self.store = self.store.to_readonly_overlay()
         _og_pre = dict(bundle.owl_import_guards or bundle.rbox_rules.get("owl_import_guards") or {})
         self._owl_allow_reflexive_rels: frozenset[str] = frozenset(
             str(r) for r in (_og_pre.get("allow_reflexive_relations") or ())
@@ -191,6 +241,33 @@ class DeltaGate:
             ]
 
         rbox = bundle.rbox_rules
+        # P0-5: Reject string literals inside integer-interned predicates in user asp_rules
+        asp_user_text = str(rbox.get("asp_rules") or "")
+        m_str = _ASP_INTERNED_STR_RE.search(asp_user_text)
+        if m_str:
+            raise ValueError(
+                f"Invalid asp_rules: string literal used in integer-interned predicate ({m_str.group(0)!r}). "
+                "Use declarative rules (conditional_owns, forbidden_values, mutually_exclusive_relations, etc.) instead."
+            )
+
+        # P0-4: forbidden_values declarative rules
+        self._forbidden_vals_by_type: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for rule in rbox.get("forbidden_values") or []:
+            owner = str(rule.get("owner") or "")
+            if owner:
+                for ct in self._concrete_subtypes.get(owner, []):
+                    self._forbidden_vals_by_type[ct].append(rule)
+
+        # P1: Configure lean rule-scoped retention on InMemoryNeighborhoodFetcher (avoids unbounded RAM growth)
+        if isinstance(self.fetcher, InMemoryNeighborhoodFetcher):
+            needed_rule_rels: set[str] = set()
+            for rule in rbox.get("asymmetric_relations") or []:
+                needed_rule_rels.update(self._concrete_subtypes.get(str(rule["relation"]), []))
+            for rule in rbox.get("mutually_exclusive_relations") or []:
+                needed_rule_rels.update(self._concrete_subtypes.get(str(rule["rel_a"]), []))
+                needed_rule_rels.update(self._concrete_subtypes.get(str(rule["rel_b"]), []))
+            self.fetcher.set_rule_rel_types(needed_rule_rels)
+
         for rule in rbox.get("conditional_owns") or []:
             for ct in self._concrete_subtypes.get(str(rule["owner"]), []):
                 self._cond_owns_by_type[ct].append(rule)
@@ -203,6 +280,27 @@ class DeltaGate:
         for rule in rbox.get("numeric_comparisons") or []:
             for ct in self._concrete_subtypes.get(str(rule["owner"]), []):
                 self._numeric_by_type[ct].append(rule)
+
+        # P0-2: irreflexive takes precedence over allow_reflexive — conflict is a hard init error!
+        irrefl_roots = {str(r["relation"]) for r in (rbox.get("irreflexive_relations") or []) if r.get("relation")}
+        irrefl_all = set(irrefl_roots)
+        for rr in irrefl_roots:
+            irrefl_all.update(self._concrete_subtypes.get(rr, []))
+        for rel_ar in sorted(self._owl_allow_reflexive_rels):
+            if rel_ar in irrefl_all or any(st in irrefl_all for st in self._concrete_subtypes.get(rel_ar, [])):
+                raise ValueError(
+                    f"owl_import_guards: relation '{rel_ar}' is both irreflexive and allow_reflexive."
+                )
+        for rule in rbox.get("acyclic_relations") or []:
+            rr = str(rule.get("relation") or "")
+            if bool(rule.get("allow_reflexive", False)) and (
+                rr in irrefl_all or any(st in irrefl_all for st in self._concrete_subtypes.get(rr, []))
+            ):
+                raise ValueError(
+                    f"owl_import_guards: relation '{rr}' is both irreflexive and allow_reflexive."
+                )
+
+        self._last_mus_errors: list[str] = []
 
         proj = bundle.attribute_projection
         self._proj_categorical = set(proj.get("categorical") or ())
@@ -240,90 +338,6 @@ class DeltaGate:
             }
         ) | self._owl_allowed_forms
 
-        # P0.2 Fail-fast validation of OWL guard configuration (never silently fall back on missing attributes)
-        if og:
-            if self._owl_default_epistemic is not None and self._owl_default_epistemic not in ("tbox_class", "abox_instance"):
-                raise ValueError(
-                    f"Invalid default_epistemic_level={self._owl_default_epistemic!r}; expected 'tbox_class' or 'abox_instance'."
-                )
-            if self._owl_default_quantifier is not None and self._owl_default_quantifier not in ("some", "only", "exact", "instance"):
-                raise ValueError(
-                    f"Invalid default_quantifier={self._owl_default_quantifier!r}; expected one of 'some', 'only', 'exact', 'instance'."
-                )
-            for cfg_key in (
-                "epistemic_level_attr",
-                "quantifier_attr",
-                "provenance_op_attr",
-                "ontological_kind_attr",
-                "polarity_attr",
-                "definition_kind_attr",
-                "uri_attr",
-                "axiom_form_attr",
-            ):
-                if cfg_key in og and og[cfg_key] is not None:
-                    aname = str(og[cfg_key])
-                    tinfo = bundle.types.get(aname)
-                    if tinfo is None or tinfo.get("kind") != "attribute":
-                        raise ValueError(
-                            f"OWL guard config '{cfg_key}={aname}' references unknown or non-attribute type in schema."
-                        )
-            if og.get("inverse_relation_pairs") and self._owl_default_epistemic is None:
-                tinfo = bundle.types.get(self._owl_epistemic_attr)
-                if tinfo is None or tinfo.get("kind") != "attribute":
-                    raise ValueError(
-                        f"OWL Trap 1 guard requires attribute '{self._owl_epistemic_attr}' in schema "
-                        "(or set default_epistemic_level: 'tbox_class' for class-only graphs)."
-                    )
-            if og.get("quantified_relations") and self._owl_default_quantifier is None:
-                tinfo = bundle.types.get(self._owl_quantifier_attr)
-                if tinfo is None or tinfo.get("kind") != "attribute":
-                    raise ValueError(
-                        f"OWL Trap 3 guard requires attribute '{self._owl_quantifier_attr}' in schema "
-                        "(or set default_quantifier: 'some' for existential-only graphs)."
-                    )
-            if (
-                bool(og.get("require_nary_equivalence", True))
-                and og.get("is_a_relation")
-                and og.get("equivalent_definitions")
-            ):
-                tinfo = bundle.types.get(self._owl_def_kind_attr)
-                if tinfo is None or tinfo.get("kind") != "attribute":
-                    raise ValueError(
-                        f"OWL Trap 6 guard requires attribute '{self._owl_def_kind_attr}' in schema "
-                        "(or set require_nary_equivalence: false)."
-                    )
-            if self._owl_strict_unknown_forms:
-                census = og.get("owl_axiom_census") or {}
-                unsupported_hits = {
-                    fname: int(census.get(fname, 0))
-                    for fname in (
-                        "gci_axioms",
-                        "nested_anonymous_fillers",
-                        "cardinality_restrictions",
-                        "has_value_restrictions",
-                        "complement_of_axioms",
-                        "union_of_axioms",
-                        "one_of_axioms",
-                    )
-                    if fname not in self._owl_allowed_forms and int(census.get(fname, 0)) > 0
-                }
-                if unsupported_hits:
-                    raise ValueError(
-                        f"Unsupported OWL axiom form(s) present under strict_unknown_owl_forms=True: {unsupported_hits}."
-                    )
-            self._proj_categorical.update(
-                {
-                    self._owl_epistemic_attr,
-                    self._owl_quantifier_attr,
-                    self._owl_prov_attr,
-                    self._owl_kind_attr,
-                    self._owl_polarity_attr,
-                    self._owl_def_kind_attr,
-                    self._owl_axiom_form_attr,
-                }
-            )
-            if self._owl_uri_attr:
-                self._proj_categorical.add(self._owl_uri_attr)
         self._owl_punned_uris: frozenset[str] = frozenset(str(u) for u in (og.get("punned_uris") or ()))
         self._owl_instance_only_rels: frozenset[str] = frozenset(str(r) for r in (og.get("instance_only_relations") or ()))
         self._owl_ui_only_rels: frozenset[str] = frozenset(str(r) for r in (og.get("ui_only_relations") or ()))
@@ -368,6 +382,181 @@ class DeltaGate:
                     "from_role": str(v_spec.get("from_role") or "subject"),
                     "to_role": str(v_spec.get("to_role") or "object"),
                 }
+
+        # P0-2 Fail-fast validation of OWL guard configuration (never silently fall back on missing attributes or roles)
+        if og:
+            if self._owl_default_epistemic is not None and self._owl_default_epistemic not in ("tbox_class", "abox_instance"):
+                raise ValueError(
+                    f"owl_import_guards: invalid default_epistemic_level '{self._owl_default_epistemic}'."
+                )
+            if self._owl_default_quantifier is not None and self._owl_default_quantifier not in ("some", "only", "exact", "instance"):
+                raise ValueError(
+                    f"owl_import_guards: invalid default_quantifier '{self._owl_default_quantifier}'."
+                )
+
+            proj_all = (
+                set(proj.get("categorical") or ())
+                | set(proj.get("presence_only") or ())
+                | set(proj.get("numeric") or ())
+            )
+
+            def _check_attr(trap_label: str, list_label: str, attr_name: str, guarded_types: set[str], *, check_proj_and_owns: bool = True) -> None:
+                tinfo = bundle.types.get(attr_name)
+                if tinfo is None or tinfo.get("kind") != "attribute":
+                    raise ValueError(
+                        f"owl_import_guards: {trap_label} active ({list_label} non-empty) but attribute '{attr_name}' is not in the schema."
+                    )
+                if check_proj_and_owns:
+                    if attr_name not in proj_all and attr_name not in self._proj_categorical:
+                        raise ValueError(
+                            f"owl_import_guards: {trap_label} active ({list_label} non-empty) but attribute '{attr_name}' is not projected."
+                        )
+                    if guarded_types:
+                        expanded: set[str] = set()
+                        for gt in guarded_types:
+                            expanded.add(gt)
+                            expanded.update(self._concrete_subtypes.get(gt, []))
+                        if not any(attr_name in (bundle.effective_owns.get(gt) or {}) for gt in expanded):
+                            raise ValueError(
+                                f"owl_import_guards: {trap_label} active ({list_label} non-empty) but attribute '{attr_name}' is not owned by any guarded type."
+                            )
+
+            def _check_role(rel_name: str, role_name: str) -> None:
+                eff_r = bundle.effective_roles.get(rel_name)
+                if eff_r is None or role_name not in eff_r:
+                    raise ValueError(
+                        f"owl_import_guards: default role '{role_name}' is not a role of relation '{rel_name}'."
+                    )
+
+            for cfg_key in (
+                "epistemic_level_attr",
+                "quantifier_attr",
+                "provenance_op_attr",
+                "ontological_kind_attr",
+                "polarity_attr",
+                "definition_kind_attr",
+                "uri_attr",
+                "axiom_form_attr",
+            ):
+                if cfg_key in og and og[cfg_key] is not None:
+                    aname = str(og[cfg_key])
+                    tinfo = bundle.types.get(aname)
+                    if tinfo is None or tinfo.get("kind") != "attribute":
+                        raise ValueError(
+                            f"owl_import_guards: '{cfg_key}={aname}' is not in the schema."
+                        )
+
+            # Trap 1: inverse_relation_pairs -> epistemic_level_attr (unless default_epistemic_level set)
+            inv_pairs = og.get("inverse_relation_pairs") or []
+            if inv_pairs:
+                inv_rels: set[str] = set()
+                for inv in inv_pairs:
+                    ra, rb = str(inv.get("rel_a") or ""), str(inv.get("rel_b") or "")
+                    if ra:
+                        inv_rels.add(ra)
+                        for rl in (inv.get("roles_a") or []):
+                            _check_role(ra, str(rl))
+                    if rb:
+                        inv_rels.add(rb)
+                        for rl in (inv.get("roles_b") or []):
+                            _check_role(rb, str(rl))
+                if self._owl_default_epistemic is None:
+                    _check_attr("trap 1", "inverse_relation_pairs", self._owl_epistemic_attr, inv_rels)
+
+            # Trap 2: punned_uris -> ontological_kind_attr (+ uri_attr if explicitly set)
+            if og.get("punned_uris"):
+                ent_types = {t for t, inf in bundle.types.items() if inf.get("kind") == "entity" and not inf.get("abstract", False)}
+                _check_attr("trap 2", "punned_uris", self._owl_kind_attr, ent_types)
+                if self._owl_uri_attr:
+                    _check_attr("trap 2", "punned_uris", self._owl_uri_attr, ent_types)
+
+            # Trap 3: quantified_relations -> quantifier_attr (unless default_quantifier set)
+            q_rels = og.get("quantified_relations") or []
+            if q_rels:
+                for qname, qcfg in self._owl_quantified_rels.items():
+                    _check_role(qname, qcfg["from_role"])
+                    _check_role(qname, qcfg["to_role"])
+                if self._owl_default_quantifier is None:
+                    _check_attr("trap 3", "quantified_relations", self._owl_quantifier_attr, set(self._owl_quantified_rels.keys()))
+
+            # Trap 4: transitive_relations -> provenance_op_attr (+ part_of roles if configured)
+            if og.get("transitive_relations"):
+                _check_attr("trap 4", "transitive_relations", self._owl_prov_attr, set(self._owl_transitive_rels))
+            if self._owl_part_of_rel:
+                _check_role(self._owl_part_of_rel, self._owl_part_role)
+                _check_role(self._owl_part_of_rel, self._owl_whole_role)
+
+            # Trap 5: negative_relations -> polarity_attr (+ taxon roles if configured)
+            if og.get("negative_relations"):
+                _check_attr("trap 5", "negative_relations", self._owl_polarity_attr, set(self._owl_negative_rels))
+            if self._owl_never_taxon_rel:
+                _check_role(self._owl_never_taxon_rel, self._owl_taxon_subj_role)
+                _check_role(self._owl_never_taxon_rel, self._owl_taxon_role)
+            if self._owl_in_taxon_rel:
+                _check_role(self._owl_in_taxon_rel, self._owl_taxon_subj_role)
+                _check_role(self._owl_in_taxon_rel, self._owl_taxon_role)
+
+            # Trap 6: equivalent_definitions + require_nary_equivalence -> definition_kind_attr on is_a_relation
+            if self._owl_is_a_rel:
+                _check_role(self._owl_is_a_rel, self._owl_is_a_sub_role)
+                _check_role(self._owl_is_a_rel, self._owl_is_a_sup_role)
+            if (
+                bool(og.get("require_nary_equivalence", True))
+                and og.get("is_a_relation")
+                and og.get("equivalent_definitions")
+            ):
+                _check_attr("trap 6", "equivalent_definitions", self._owl_def_kind_attr, {str(og["is_a_relation"])})
+
+            # Check property_relation_map & explicit property_chains roles
+            for _pname, pspec in self._owl_prop_rel_map.items():
+                _check_role(pspec["relation"], pspec["from_role"])
+                _check_role(pspec["relation"], pspec["to_role"])
+            for ch in og.get("property_chains") or []:
+                if ch.get("rel_1"):
+                    _check_role(str(ch["rel_1"]), str(ch.get("r1_from") or "part"))
+                    _check_role(str(ch["rel_1"]), str(ch.get("r1_to") or "whole"))
+                if ch.get("rel_2"):
+                    _check_role(str(ch["rel_2"]), str(ch.get("r2_from") or "part"))
+                    _check_role(str(ch["rel_2"]), str(ch.get("r2_to") or "whole"))
+
+            # P0-3: Fail-closed strict_unknown_owl_forms check (missing/null census = error; unrecognized NEVER allowlistable!)
+            if self._owl_strict_unknown_forms:
+                if "owl_axiom_census" not in og or og["owl_axiom_census"] is None:
+                    raise ValueError(
+                        "strict_unknown_owl_forms: census missing in policy bundle (bundle built without --owl?)."
+                    )
+                census = og["owl_axiom_census"]
+                unrec_cnt = int(census.get("unrecognized_owl_elements", 0))
+                if unrec_cnt > 0:
+                    unrec_detail = og.get("owl_axiom_census_unrecognized") or {"unrecognized_owl_elements": unrec_cnt}
+                    raise ValueError(
+                        f"strict_unknown_owl_forms: unrecognized OWL elements present: {unrec_detail}."
+                    )
+                unsupported_hits = {
+                    fname: int(fval)
+                    for fname, fval in census.items()
+                    if fname != "unrecognized_owl_elements"
+                    and fname not in _SUPPORTED_OWL_CENSUS_FORMS
+                    and fname not in self._owl_allowed_forms
+                    and int(fval) > 0
+                }
+                if unsupported_hits:
+                    raise ValueError(
+                        f"strict_unknown_owl_forms: unsupported forms present: {unsupported_hits}."
+                    )
+            self._proj_categorical.update(
+                {
+                    self._owl_epistemic_attr,
+                    self._owl_quantifier_attr,
+                    self._owl_prov_attr,
+                    self._owl_kind_attr,
+                    self._owl_polarity_attr,
+                    self._owl_def_kind_attr,
+                    self._owl_axiom_form_attr,
+                }
+            )
+            if self._owl_uri_attr:
+                self._proj_categorical.add(self._owl_uri_attr)
         self._onto_kind_by_key: dict[str, str] = {}
         self._owl_history_records: dict[str, DeltaRecord] = {}
         self._owl_guard_rel_types: set[str] = set()
@@ -996,8 +1185,10 @@ class DeltaGate:
                 else:
                     decoded.append(str(sym))
             return sorted(decoded)
-        except Exception:  # noqa: BLE001 -- preserve triage outcome on MUS timeout
-            return []
+        except Exception as exc:  # noqa: BLE001 -- preserve triage outcome while surfacing MUS failure
+            err_msg = f"{rule_id}/{rec.record_id}: {type(exc).__name__}: {exc}"
+            self._last_mus_errors.append(err_msg)
+            return [f"MUS_ERROR: {type(exc).__name__}: {exc}"]
 
     def _build_schema_gap_proposal(
         self,
@@ -1159,7 +1350,7 @@ class DeltaGate:
                     TriagedRecord(
                         record=rec,
                         disposition=TriageDisposition.REJECT,
-                        reason_code="unsupported_owl_axiom_form",
+                        reason_code="owl_strict_unknown_form",
                         detail=(
                             f"Fail-closed OWL guard: axiom_form={ax_form!r} on '{rec.type_name}' "
                             "is not supported or allowlisted under strict_unknown_owl_forms=True."
@@ -1349,6 +1540,35 @@ class DeltaGate:
                     None,
                 )
 
+        for rule in self._forbidden_vals_by_type.get(rec.type_name, []):
+            f_attr = str(rule.get("attr") or "")
+            f_vals = {str(x) for x in (rule.get("values") or ())}
+            if not f_attr or not f_vals:
+                continue
+            for raw_v in rec.attributes.get(f_attr) or []:
+                if str(raw_v) in f_vals:
+                    disp = (
+                        TriageDisposition.QUARANTINE
+                        if str(rule.get("disposition") or "REJECT").upper() == "QUARANTINE"
+                        else TriageDisposition.REJECT
+                    )
+                    rid = str(rule.get("id") or f"forbidden_{rec.type_name}_{f_attr}")
+                    msg = str(
+                        rule.get("message")
+                        or f"Forbidden value {raw_v!r} for '{f_attr}' on '{rec.type_name}'."
+                    )
+                    return (
+                        TriagedRecord(
+                            record=rec,
+                            disposition=disp,
+                            reason_code="forbidden_value_violation",
+                            detail=msg,
+                            rule_id=rid,
+                            replayed_count=replayed_cnt,
+                        ),
+                        None,
+                    )
+
         for rule in self._cond_owns_by_type.get(rec.type_name, []):
             when_attr = str(rule.get("when_attr") or "")
             vals = [str(x) for x in (rec.attributes.get(when_attr) or [])]
@@ -1496,10 +1716,10 @@ class DeltaGate:
             for role, pkeys in rec.roles.items():
                 allowed = set(role_map[role].get("allowed_players") or [])
                 for pk in pkeys:
-                    ptype = rec.player_types.get(pk) or known_keys.get(pk)
-                    if ptype is None:
+                    if pk not in known_keys:
                         missing_deps.append(pk)
                         continue
+                    ptype = known_keys[pk]
                     if ptype not in allowed:
                         if policy.get("classify_missing_plays_as_gap"):
                             prop = self._build_schema_gap_proposal("missing_plays", rec, role=role, value=ptype)
@@ -1796,6 +2016,38 @@ class DeltaGate:
                 if rec.key_value:
                     known_keys[rec.key_value] = rec.type_name
 
+        # P1 Pre-check 0: @key payload conflict detection (exact copy = idempotent ACCEPT; different payload = REJECT!)
+        batch_hashes: dict[str, str] = {}
+        if survivors:
+            keyed_recs = [r for r in survivors if r.key_value]
+            if keyed_recs:
+                persisted_hashes = self.store.get_key_payload_hashes([r.key_value for r in keyed_recs if r.key_value])
+                next_survivors_k: list[DeltaRecord] = []
+                for rec in survivors:
+                    kv = rec.key_value
+                    if not kv:
+                        next_survivors_k.append(rec)
+                        continue
+                    cur_h = _canonical_payload_hash(rec)
+                    prev_h = persisted_hashes.get(kv) or batch_hashes.get(kv)
+                    if prev_h is not None and prev_h != cur_h:
+                        tr = TriagedRecord(
+                            record=rec,
+                            disposition=TriageDisposition.REJECT,
+                            reason_code="key_payload_conflict",
+                            detail=(
+                                f"Record '{rec.record_id}' reuses @key '{kv}' on '{rec.type_name}' "
+                                "with different attributes or role players than an earlier accepted record."
+                            ),
+                            conflicting_ids=[kv],
+                            replayed_count=int(rec.metadata.get("_replayed_count", 0)),
+                        )
+                        _handle_triage(tr, None)
+                    else:
+                        batch_hashes[kv] = cur_h
+                        next_survivors_k.append(rec)
+                survivors = next_survivors_k
+
         # P1 Pre-check A: @unique attribute collisions (persistent store + intra-batch)
         if survivors and self._unique_attrs_by_type:
             uniq_checks: list[tuple[str, str, str, str]] = []
@@ -1930,11 +2182,13 @@ class DeltaGate:
                 survivors = next_survivors_p
 
         dag_edges_by_rel: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+        dag_rule_id_by_rel: dict[str, str] = {}
         for rec in survivors:
             if rec.kind != "relation":
                 continue
             for rule in self._acyclic_by_rel.get(rec.type_name, []):
                 rel_key = str(rule["relation"])
+                dag_rule_id_by_rel.setdefault(rel_key, str(rule.get("id") or f"acyclic_{rel_key}"))
                 from_r = str(rule["from_role"])
                 to_r = str(rule["to_role"])
                 for u in rec.roles.get(from_r) or []:
@@ -1960,7 +2214,7 @@ class DeltaGate:
                         disposition=TriageDisposition.REJECT,
                         reason_code="dag_cycle_violation",
                         detail=f"Adding '{rec.record_id}' introduces cycle on '{rel_key}': {' -> '.join(path)}.",
-                        rule_id=f"acyclic_{rel_key}",
+                        rule_id=dag_rule_id_by_rel.get(rel_key, f"acyclic_{rel_key}"),
                         replayed_count=int(rec.metadata.get("_replayed_count", 0)),
                     )
                     _handle_triage(tr, None)
@@ -2062,8 +2316,19 @@ class DeltaGate:
                 if self._owl_guards and rec.kind == "relation" and rec.type_name in self._owl_guard_rel_types:
                     self._owl_history_records[rec.record_id] = rec
 
-        if newly_accepted_keys:
-            self.store.record_known_keys(newly_accepted_keys)
+        new_key_hashes = [
+            (r.key_value, batch_hashes[r.key_value] if r.key_value in batch_hashes else _canonical_payload_hash(r))
+            for r in accepted_recs
+            if r.key_value
+        ]
+        if newly_accepted_keys or new_key_hashes:
+            if hasattr(self.store, "record_known_keys_and_hashes"):
+                self.store.record_known_keys_and_hashes(newly_accepted_keys, new_key_hashes)
+            else:
+                if newly_accepted_keys:
+                    self.store.record_known_keys(newly_accepted_keys)
+                if new_key_hashes:
+                    self.store.record_key_payload_hashes(new_key_hashes)
         new_dag_edges: list[tuple[str, str, str]] = []
         new_unique_entries: list[tuple[str, str, str, str]] = []
         plays_inc_counter: dict[tuple[str, str], int] = defaultdict(int)
@@ -2097,7 +2362,11 @@ class DeltaGate:
             self.store.record_unique_values(new_unique_entries)
         if plays_inc_counter:
             self.store.increment_plays_counts((pk, rr, cnt) for (pk, rr), cnt in plays_inc_counter.items())
-        if accepted_recs:
+        if accepted_recs and not (
+            isinstance(self.store, SQLiteTriageStore)
+            and isinstance(self.fetcher, InMemoryNeighborhoodFetcher)
+            and not self.fetcher._rule_rel_types
+        ):
             self.fetcher.record_committed(accepted_recs)
 
         if newly_accepted_keys and replay_depth < self.max_replay_depth and not self.read_only:
@@ -2130,12 +2399,17 @@ class DeltaGate:
             "edges_per_sec": round((len(batch.records) / max(total_ms / 1000.0, 1e-6)), 1),
             "read_only": self.read_only,
         }
+        if self._last_mus_errors:
+            verdict.stats["mus_errors"] = list(self._last_mus_errors)
+            self._last_mus_errors.clear()
         return verdict
 
     def validate_batch(self, batch: DeltaBatch) -> GateVerdict:
         return self._validate_batch_internal(batch, replay_depth=0)
 
     def flush_deferred(self, reason: str = "unresolved_dependency_at_flush") -> list[TriagedRecord]:
+        if self.read_only:
+            raise ValueError("--read-only cannot be combined with --flush-deferred.")
         return self.store.flush_expired_deferred(reason=reason)
 
     def list_schema_gap_proposals(self, min_occurrences: int = 1) -> list[SchemaGapProposal]:
@@ -2148,12 +2422,12 @@ class DeltaGate:
         return self.store.export_jsonl(out_dir, min_gap_occurrences=min_gap_occurrences)
 
 
-def iter_jsonl_batches(jsonl_path: str | Path, batch_size: int = 2000) -> list[DeltaBatch]:
+def iter_jsonl_batches(jsonl_path: str | Path, batch_size: int = 2000) -> Iterator[DeltaBatch]:
+    """Lazily stream micro-batches from ``jsonl_path`` without loading the entire file into RAM."""
     p = Path(jsonl_path)
     if not p.exists():
         raise ValueError(f"Ingestion JSONL file does not exist: {p}")
     bsz = max(1, int(batch_size))
-    batches: list[DeltaBatch] = []
     cur: list[DeltaRecord] = []
     batch_idx = 0
     with p.open("r", encoding="utf-8") as fh:
@@ -2168,12 +2442,11 @@ def iter_jsonl_batches(jsonl_path: str | Path, batch_size: int = 2000) -> list[D
             cur.append(DeltaRecord.from_dict(data))
             if len(cur) >= bsz:
                 batch_idx += 1
-                batches.append(DeltaBatch(batch_id=f"batch_{batch_idx}", records=cur, source=str(p)))
+                yield DeltaBatch(batch_id=f"batch_{batch_idx}", records=cur, source=str(p))
                 cur = []
     if cur:
         batch_idx += 1
-        batches.append(DeltaBatch(batch_id=f"batch_{batch_idx}", records=cur, source=str(p)))
-    return batches
+        yield DeltaBatch(batch_id=f"batch_{batch_idx}", records=cur, source=str(p))
 
 
 def run_graph_validation(
@@ -2190,29 +2463,40 @@ def run_graph_validation(
     commit_live_callback: Any | None = None,
     schema_hint: str = "<schema_dir>",
     read_only: bool = False,
+    retain_accepted: bool = True,
 ) -> GraphValidationReport:
     """Stream an ingestion JSONL file through TGV and return an actionable ``GraphValidationReport``."""
     if read_only and commit_live_callback is not None:
-        raise ValueError("Cannot use commit_live_callback when read_only=True.")
+        raise ValueError("--read-only cannot be combined with --commit-live.")
+    if read_only and flush_deferred:
+        raise ValueError("--read-only cannot be combined with --flush-deferred.")
     gate = DeltaGate(bundle, store=store, fetcher=fetcher, read_only=read_only)
-    batches = iter_jsonl_batches(jsonl_path, batch_size=batch_size)
 
     agg = GateVerdict(batch_id="all", schema_hash=bundle.schema_hash)
     t_start = time.perf_counter()
+    batches_processed = 0
     total_input = 0
     total_neighbors = 0
     total_committed = 0
     commit_errors: list[tuple[str, str]] = []
+    all_mus_errors: list[str] = []
 
-    for batch in batches:
+    for batch in iter_jsonl_batches(jsonl_path, batch_size=batch_size):
+        batches_processed += 1
         total_input += len(batch.records)
         v = gate.validate_batch(batch)
         total_neighbors += int(v.stats.get("db_neighbors_fetched", 0))
-        agg.accepted.extend(v.accepted)
+        if v.stats.get("mus_errors"):
+            all_mus_errors.extend(v.stats["mus_errors"])
+        if retain_accepted:
+            agg.accepted.extend(v.accepted)
+            agg.replayed_verdicts.extend(v.replayed_verdicts)
+        else:
+            agg.accepted_count = (agg.accepted_count or 0) + v.total_accepted
+            agg.replayed_count = (agg.replayed_count or 0) + v.total_replayed
         agg.quarantined.extend(v.quarantined)
         agg.schema_candidates.extend(v.schema_candidates)
         agg.rejected.extend(v.rejected)
-        agg.replayed_verdicts.extend(v.replayed_verdicts)
         if commit_live_callback is not None and v.accepted:
             c_ok, c_errs = commit_live_callback(v.accepted)
             total_committed += c_ok
@@ -2222,15 +2506,18 @@ def run_graph_validation(
         agg.rejected.extend(gate.flush_deferred())
     else:
         still_deferred = gate.store.counts().get("deferred", 0)
-        for idx_d in range(still_deferred):
-            agg.deferred.append(
-                TriagedRecord(
-                    record=DeltaRecord(record_id=f"deferred_{idx_d + 1}", kind="entity", type_name="deferred"),
-                    disposition=TriageDisposition.DEFER,
-                    reason_code="missing_dependency",
-                    detail="Parked awaiting missing dependencies.",
+        if retain_accepted:
+            for idx_d in range(still_deferred):
+                agg.deferred.append(
+                    TriagedRecord(
+                        record=DeltaRecord(record_id=f"deferred_{idx_d + 1}", kind="entity", type_name="deferred"),
+                        disposition=TriageDisposition.DEFER,
+                        reason_code="missing_dependency",
+                        detail="Parked awaiting missing dependencies.",
+                    )
                 )
-            )
+        else:
+            agg.deferred_count = still_deferred
 
     elapsed_ms = (time.perf_counter() - t_start) * 1000.0
     proposals = gate.list_schema_gap_proposals(min_occurrences=min_gap_occurrences)
@@ -2240,7 +2527,7 @@ def run_graph_validation(
         exported = {k: str(v) for k, v in gate.export_triage(export_dir, min_gap_occurrences=min_gap_occurrences).items()}
 
     agg.stats = {
-        "batches_processed": len(batches),
+        "batches_processed": batches_processed,
         "input_records": total_input,
         "db_neighbors_fetched": total_neighbors,
         "elapsed_ms": round(elapsed_ms, 2),
@@ -2248,6 +2535,8 @@ def run_graph_validation(
         "store_counts": gate.store.counts(),
         "read_only": bool(read_only),
     }
+    if all_mus_errors:
+        agg.stats["mus_errors"] = all_mus_errors
     if commit_live_callback is not None:
         agg.stats["live_committed"] = total_committed
         agg.stats["live_commit_errors"] = len(commit_errors)

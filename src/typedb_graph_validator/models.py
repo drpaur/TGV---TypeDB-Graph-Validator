@@ -197,19 +197,34 @@ class GateVerdict:
     schema_candidates: list[TriagedRecord] = field(default_factory=list)
     rejected: list[TriagedRecord] = field(default_factory=list)
     replayed_verdicts: list[TriagedRecord] = field(default_factory=list)
+    accepted_count: int | None = None
+    deferred_count: int | None = None
+    replayed_count: int | None = None
     stats: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def total_accepted(self) -> int:
+        return self.accepted_count if self.accepted_count is not None else len(self.accepted)
+
+    @property
+    def total_deferred(self) -> int:
+        return self.deferred_count if self.deferred_count is not None else len(self.deferred)
+
+    @property
+    def total_replayed(self) -> int:
+        return self.replayed_count if self.replayed_count is not None else len(self.replayed_verdicts)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "batch_id": self.batch_id,
             "schema_hash": self.schema_hash,
             "counts": {
-                "accepted": len(self.accepted),
-                "deferred": len(self.deferred),
+                "accepted": self.total_accepted,
+                "deferred": self.total_deferred,
                 "quarantined": len(self.quarantined),
                 "schema_change_candidates": len(self.schema_candidates),
                 "rejected": len(self.rejected),
-                "replayed": len(self.replayed_verdicts),
+                "replayed": self.total_replayed,
             },
             "stats": dict(self.stats),
             "accepted": [r.to_dict() for r in self.accepted],

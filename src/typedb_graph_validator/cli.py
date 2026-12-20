@@ -167,7 +167,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     driver = None
     try:
         if args.read_only and args.commit_live:
-            raise ValueError("Cannot combine --read-only with --commit-live.")
+            raise ValueError("--read-only cannot be combined with --commit-live.")
+        if args.read_only and args.flush_deferred:
+            raise ValueError("--read-only cannot be combined with --flush-deferred.")
         bundle = load_policy_bundle(args.policy_bundle)
         if args.commit_live or args.verify_live_schema:
             validate_port(args.port)
@@ -201,33 +203,69 @@ def main(argv: Sequence[str] | None = None) -> int:
                 stats_out=commit_stats,
             )
 
-        store = SQLiteTriageStore(args.triage_db) if args.triage_db else None
-        log(f"[TGV] Validating '{args.ingest_jsonl}' in micro-batches of {args.batch_size} (workers={args.workers})...")
+        store = SQLiteTriageStore(args.triage_db, read_only=bool(args.read_only)) if args.triage_db else None
+        log(f"[TGV] Validating '{args.ingest_jsonl}' in micro-batches of {args.batch_size} (workers={args.workers}, read_only={bool(args.read_only)})...")
         if args.workers > 1 and not args.commit_live:
+            import time as _time
             from typedb_graph_validator.engine import iter_jsonl_batches
             from typedb_graph_validator.models import GateVerdict
             from typedb_graph_validator.parallel import PartitionedDeltaGate
             from typedb_graph_validator.reporting import GraphValidationReport, build_resolution_playbook
 
             t_dir = Path(args.triage_db).with_suffix(".shards") if args.triage_db else None
-            pgate = PartitionedDeltaGate(bundle, workers=args.workers, triage_dir=t_dir, read_only=bool(args.read_only))
+            pgate = PartitionedDeltaGate(
+                bundle,
+                workers=args.workers,
+                triage_dir=t_dir,
+                read_only=bool(args.read_only),
+                track_exports=(args.export_dir is not None),
+            )
             try:
-                batches = iter_jsonl_batches(args.ingest_jsonl, batch_size=args.batch_size)
-                agg = GateVerdict(batch_id="all", schema_hash=bundle.schema_hash)
+                t_start = _time.perf_counter()
+                agg = GateVerdict(
+                    batch_id="all",
+                    schema_hash=bundle.schema_hash,
+                    accepted_count=0,
+                    deferred_count=0,
+                    replayed_count=0,
+                )
+                batches_processed = 0
                 total_in = 0
-                for b in batches:
+                for b in iter_jsonl_batches(args.ingest_jsonl, batch_size=args.batch_size):
+                    batches_processed += 1
                     total_in += len(b.records)
-                    v = pgate.validate_batch(b)
-                    agg.accepted.extend(v.accepted)
-                    agg.deferred.extend(v.deferred)
+                    v = pgate.validate_batch(b, return_accepted=False)
+                    agg.accepted_count = (agg.accepted_count or 0) + v.total_accepted
+                    agg.deferred_count = (agg.deferred_count or 0) + v.total_deferred
+                    agg.replayed_count = (agg.replayed_count or 0) + v.total_replayed
                     agg.quarantined.extend(v.quarantined)
                     agg.schema_candidates.extend(v.schema_candidates)
                     agg.rejected.extend(v.rejected)
-                    agg.replayed_verdicts.extend(v.replayed_verdicts)
+                if args.flush_deferred:
+                    agg.rejected.extend(pgate.flush_deferred())
+                    agg.deferred.clear()
+                    agg.deferred_count = 0
+                elapsed_ms = (_time.perf_counter() - t_start) * 1000.0
                 props = pgate.list_schema_gap_proposals(min_occurrences=args.min_gap_occurrences)
                 top_deps = pgate.top_blocking_dependencies(limit=20)
+                exported: dict[str, str] = {}
+                if args.export_dir is not None:
+                    exported = {
+                        k: str(v)
+                        for k, v in pgate.export_triage(
+                            args.export_dir,
+                            min_gap_occurrences=args.min_gap_occurrences,
+                        ).items()
+                    }
                 exp_hint = str(args.export_dir) if args.export_dir else "<export_dir>"
-                agg.stats = {"batches_processed": len(batches), "input_records": total_in, "workers": args.workers}
+                agg.stats = {
+                    "batches_processed": batches_processed,
+                    "input_records": total_in,
+                    "workers": args.workers,
+                    "read_only": bool(args.read_only),
+                    "elapsed_ms": round(elapsed_ms, 2),
+                    "edges_per_sec": round((total_in / max(elapsed_ms / 1000.0, 1e-6)), 1),
+                }
                 playbook = build_resolution_playbook(agg, props, top_deps, schema_hint=args.schema_hint, export_dir=exp_hint)
                 report = GraphValidationReport(
                     schema_hash=bundle.schema_hash,
@@ -237,6 +275,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     top_blocking_deps=top_deps,
                     resolution_items=playbook,
                     missing_live_types=missing_types,
+                    exported_files=exported,
                     schema_hint=args.schema_hint,
                     export_dir_hint=exp_hint,
                 )
@@ -256,6 +295,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 commit_live_callback=commit_cb,
                 schema_hint=args.schema_hint,
                 read_only=bool(args.read_only),
+                retain_accepted=False,
             )
             if commit_stats:
                 report.verdict.stats.update(commit_stats)

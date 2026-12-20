@@ -958,6 +958,7 @@
     ],
     "mutually_exclusive_relations": [],
     "numeric_comparisons": [],
+    "forbidden_values": [],
     "asp_rules": ""
   },
   "attribute_projection": {
@@ -1038,6 +1039,39 @@
         ]
       }
     ],
+    "owl_axiom_census": {
+      "gci_axioms": 0,
+      "nested_anonymous_fillers": 0,
+      "cardinality_restrictions": 0,
+      "has_value_restrictions": 0,
+      "has_self_restrictions": 0,
+      "complement_of_axioms": 0,
+      "union_of_axioms": 0,
+      "one_of_axioms": 0,
+      "annotated_axioms": 0,
+      "subclass_restrictions": 0,
+      "equivalent_class_axioms": 1,
+      "equivalent_named_class": 0,
+      "disjoint_with_axioms": 2,
+      "all_disjoint_classes": 1,
+      "disjoint_union_of": 0,
+      "punned_uris": 1,
+      "inverse_of_axioms": 1,
+      "transitive_properties": 1,
+      "symmetric_properties": 0,
+      "asymmetric_properties": 0,
+      "reflexive_properties": 0,
+      "irreflexive_properties": 0,
+      "functional_properties": 0,
+      "inverse_functional_properties": 0,
+      "property_chain_axioms": 1,
+      "property_disjoint_with": 0,
+      "negative_property_assertions": 0,
+      "has_key": 0,
+      "object_inverse_of": 0,
+      "unrecognized_owl_elements": 0
+    },
+    "owl_axiom_census_unrecognized": {},
     "epistemic_level_attr": "epistemic_level",
     "quantifier_attr": "quantifier",
     "provenance_op_attr": "provenance_op",
@@ -1109,5 +1143,7 @@
     "part_role": "part",
     "whole_role": "whole",
     "require_nary_equivalence": true
-  }
+  },
+  "owl_import_guards_unresolved": [],
+  "bundle_warnings": []
 }

@@ -33,6 +33,8 @@ class PolicyBundle:
     schema_gap_policy: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_SCHEMA_GAP_POLICY))
     effective_plays_max_cards: dict[str, dict[str, int]] = field(default_factory=dict)
     owl_import_guards: dict[str, Any] = field(default_factory=dict)
+    owl_import_guards_unresolved: list[str] = field(default_factory=list)
+    bundle_warnings: list[str] = field(default_factory=list)
 
     @property
     def has_cross_edge_asp_rules(self) -> bool:
@@ -72,6 +74,8 @@ class PolicyBundle:
             "schema_gap_policy": self.schema_gap_policy,
             "effective_plays_max_cards": self.effective_plays_max_cards,
             "owl_import_guards": self.owl_import_guards,
+            "owl_import_guards_unresolved": self.owl_import_guards_unresolved,
+            "bundle_warnings": self.bundle_warnings,
         }
 
     @classmethod
@@ -98,6 +102,8 @@ class PolicyBundle:
             schema_gap_policy=policy,
             effective_plays_max_cards=plays_max_cards,
             owl_import_guards=dict(data.get("owl_import_guards") or {}),
+            owl_import_guards_unresolved=list(data.get("owl_import_guards_unresolved") or []),
+            bundle_warnings=list(data.get("bundle_warnings") or []),
         )
 
 

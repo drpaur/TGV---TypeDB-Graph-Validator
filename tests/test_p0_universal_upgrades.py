@@ -52,7 +52,7 @@ def test_read_only_mode_forbids_commit_and_disables_auto_replay(tmp_path: Path) 
     assert rc == 2
 
     # 2. run_graph_validation refuses commit_live_callback when read_only=True
-    with pytest.raises(ValueError, match="read_only=True"):
+    with pytest.raises(ValueError, match="--read-only cannot be combined with --commit-live"):
         run_graph_validation(
             bundle,
             stream,
@@ -94,7 +94,8 @@ def test_read_only_mode_forbids_commit_and_disables_auto_replay(tmp_path: Path) 
         )
         assert len(v2.accepted) == 2
         assert v2.replayed_verdicts == []
-        assert store.counts()["deferred"] == 1
+        assert gate.store.counts()["deferred"] == 1
+        assert store.counts()["deferred"] == 0
     finally:
         store.close()
 
@@ -113,7 +114,7 @@ def test_fail_fast_missing_guard_attr_and_class_only_default_mode(tmp_path: Path
         owns_map.pop("epistemic_level", None)
     no_ep_bundle.owl_import_guards.pop("epistemic_level_attr", None)
     no_ep_bundle.owl_import_guards.pop("default_epistemic_level", None)
-    with pytest.raises(ValueError, match="default_epistemic_level"):
+    with pytest.raises(ValueError, match="trap 1 active.*epistemic_level.*not in the schema"):
         DeltaGate(no_ep_bundle)
 
     # 3. Setting default_epistemic_level="tbox_class" enables class-only mode WITHOUT epistemic_level attr
@@ -269,6 +270,6 @@ def test_strict_unknown_owl_forms_fail_closed_census_and_record(tmp_path: Path) 
         assert v.quarantined == []
         assert [t.record.record_id for t in v.rejected] == ["rel_unknown_form"]
         assert v.rejected[0].disposition is TriageDisposition.REJECT
-        assert v.rejected[0].reason_code == "unsupported_owl_axiom_form"
+        assert v.rejected[0].reason_code == "owl_strict_unknown_form"
     finally:
         store.close()
