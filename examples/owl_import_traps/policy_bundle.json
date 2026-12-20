@@ -1,0 +1,1113 @@
+{
+  "bundle_version": "1.0",
+  "schema_hash": "c5d1238b6c680548a33cfb6864f341ec0ff97cf023c38e6ad7dfe1aa7e025077",
+  "types": {
+    "case_entity": {
+      "kind": "entity",
+      "abstract": false,
+      "sub": null,
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "case_entity"
+      ]
+    },
+    "causative_agent": {
+      "kind": "relation",
+      "abstract": false,
+      "sub": null,
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "causative_agent"
+      ]
+    },
+    "concept_id": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "concept_id"
+      ]
+    },
+    "definition_kind": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": null,
+      "values": [
+        "necessary_and_sufficient",
+        "necessary_only"
+      ],
+      "range": null,
+      "ancestors": [
+        "definition_kind"
+      ]
+    },
+    "edge_id": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "edge_id"
+      ]
+    },
+    "epistemic_level": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": null,
+      "values": [
+        "abox_instance",
+        "tbox_class"
+      ],
+      "range": null,
+      "ancestors": [
+        "epistemic_level"
+      ]
+    },
+    "has_part": {
+      "kind": "relation",
+      "abstract": false,
+      "sub": null,
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "has_part"
+      ]
+    },
+    "in_taxon": {
+      "kind": "relation",
+      "abstract": false,
+      "sub": null,
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "in_taxon"
+      ]
+    },
+    "instance_symmetric_link": {
+      "kind": "relation",
+      "abstract": false,
+      "sub": null,
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "instance_symmetric_link"
+      ]
+    },
+    "label": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "label"
+      ]
+    },
+    "logical_definition": {
+      "kind": "relation",
+      "abstract": false,
+      "sub": null,
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "logical_definition"
+      ]
+    },
+    "never_in_taxon": {
+      "kind": "relation",
+      "abstract": false,
+      "sub": null,
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "never_in_taxon"
+      ]
+    },
+    "ontological_kind": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": null,
+      "values": [
+        "class_concept",
+        "individual_instance",
+        "punned_dual"
+      ],
+      "range": null,
+      "ancestors": [
+        "ontological_kind"
+      ]
+    },
+    "ontology_concept": {
+      "kind": "entity",
+      "abstract": false,
+      "sub": null,
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "ontology_concept"
+      ]
+    },
+    "part_of": {
+      "kind": "relation",
+      "abstract": false,
+      "sub": null,
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "part_of"
+      ]
+    },
+    "polarity": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": null,
+      "values": [
+        "negative",
+        "positive"
+      ],
+      "range": null,
+      "ancestors": [
+        "polarity"
+      ]
+    },
+    "property_name": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "property_name"
+      ]
+    },
+    "provenance_op": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": null,
+      "values": [
+        "asserted",
+        "independently_asserted",
+        "owl_inverse_materialized",
+        "ui_nav"
+      ],
+      "range": null,
+      "ancestors": [
+        "provenance_op"
+      ]
+    },
+    "quantifier": {
+      "kind": "attribute",
+      "abstract": false,
+      "sub": null,
+      "value_type": "string",
+      "regex": null,
+      "values": [
+        "exact",
+        "instance",
+        "only",
+        "some"
+      ],
+      "range": null,
+      "ancestors": [
+        "quantifier"
+      ]
+    },
+    "sub_class_of": {
+      "kind": "relation",
+      "abstract": false,
+      "sub": null,
+      "value_type": null,
+      "regex": null,
+      "values": null,
+      "range": null,
+      "ancestors": [
+        "sub_class_of"
+      ]
+    }
+  },
+  "effective_owns": {
+    "case_entity": {
+      "concept_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "label": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "ontological_kind": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "class_concept",
+          "individual_instance",
+          "punned_dual"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    },
+    "causative_agent": {
+      "edge_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "polarity": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "negative",
+          "positive"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    },
+    "has_part": {
+      "edge_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "epistemic_level": {
+        "card": "1..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "abox_instance",
+          "tbox_class"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "polarity": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "negative",
+          "positive"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "provenance_op": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "asserted",
+          "independently_asserted",
+          "owl_inverse_materialized",
+          "ui_nav"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "quantifier": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "exact",
+          "instance",
+          "only",
+          "some"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    },
+    "in_taxon": {
+      "edge_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "polarity": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "negative",
+          "positive"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    },
+    "instance_symmetric_link": {
+      "edge_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    },
+    "logical_definition": {
+      "definition_kind": {
+        "card": "1..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "necessary_and_sufficient",
+          "necessary_only"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "edge_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "property_name": {
+        "card": "1..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "quantifier": {
+        "card": "1..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "exact",
+          "instance",
+          "only",
+          "some"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    },
+    "never_in_taxon": {
+      "edge_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "polarity": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "negative",
+          "positive"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    },
+    "ontology_concept": {
+      "concept_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "label": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "ontological_kind": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "class_concept",
+          "individual_instance",
+          "punned_dual"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    },
+    "part_of": {
+      "edge_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "epistemic_level": {
+        "card": "1..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "abox_instance",
+          "tbox_class"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "polarity": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "negative",
+          "positive"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "provenance_op": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "asserted",
+          "independently_asserted",
+          "owl_inverse_materialized",
+          "ui_nav"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "quantifier": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "exact",
+          "instance",
+          "only",
+          "some"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    },
+    "sub_class_of": {
+      "definition_kind": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "necessary_and_sufficient",
+          "necessary_only"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "edge_id": {
+        "card": "0..1",
+        "min_card": 1,
+        "max_card": 1,
+        "key": true,
+        "unique": false,
+        "values": null,
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      },
+      "polarity": {
+        "card": "0..1",
+        "min_card": 0,
+        "max_card": 1,
+        "key": false,
+        "unique": false,
+        "values": [
+          "negative",
+          "positive"
+        ],
+        "regex": null,
+        "range": null,
+        "value_type": "string"
+      }
+    }
+  },
+  "effective_roles": {
+    "causative_agent": {
+      "agent": {
+        "declaring_rel": "causative_agent",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "case_entity",
+          "ontology_concept"
+        ]
+      },
+      "effect": {
+        "declaring_rel": "causative_agent",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "case_entity",
+          "ontology_concept"
+        ]
+      }
+    },
+    "has_part": {
+      "part": {
+        "declaring_rel": "has_part",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "ontology_concept"
+        ]
+      },
+      "whole": {
+        "declaring_rel": "has_part",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "ontology_concept"
+        ]
+      }
+    },
+    "in_taxon": {
+      "entity_term": {
+        "declaring_rel": "in_taxon",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "ontology_concept"
+        ]
+      },
+      "taxon": {
+        "declaring_rel": "in_taxon",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "ontology_concept"
+        ]
+      }
+    },
+    "instance_symmetric_link": {
+      "endpoint": {
+        "declaring_rel": "instance_symmetric_link",
+        "overrides": null,
+        "min_card": 2,
+        "max_card": 2,
+        "allowed_players": [
+          "case_entity",
+          "ontology_concept"
+        ]
+      }
+    },
+    "logical_definition": {
+      "defined_class": {
+        "declaring_rel": "logical_definition",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "ontology_concept"
+        ]
+      },
+      "differentia_target": {
+        "declaring_rel": "logical_definition",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "ontology_concept"
+        ]
+      },
+      "genus": {
+        "declaring_rel": "logical_definition",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "ontology_concept"
+        ]
+      }
+    },
+    "never_in_taxon": {
+      "entity_term": {
+        "declaring_rel": "never_in_taxon",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "ontology_concept"
+        ]
+      },
+      "taxon": {
+        "declaring_rel": "never_in_taxon",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "ontology_concept"
+        ]
+      }
+    },
+    "part_of": {
+      "part": {
+        "declaring_rel": "part_of",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "ontology_concept"
+        ]
+      },
+      "whole": {
+        "declaring_rel": "part_of",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "ontology_concept"
+        ]
+      }
+    },
+    "sub_class_of": {
+      "subtype": {
+        "declaring_rel": "sub_class_of",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "case_entity",
+          "ontology_concept"
+        ]
+      },
+      "supertype": {
+        "declaring_rel": "sub_class_of",
+        "overrides": null,
+        "min_card": 1,
+        "max_card": 1,
+        "allowed_players": [
+          "ontology_concept"
+        ]
+      }
+    }
+  },
+  "role_ancestors": {
+    "causative_agent": {
+      "agent": [
+        "agent"
+      ],
+      "effect": [
+        "effect"
+      ]
+    },
+    "has_part": {
+      "part": [
+        "part"
+      ],
+      "whole": [
+        "whole"
+      ]
+    },
+    "in_taxon": {
+      "entity_term": [
+        "entity_term"
+      ],
+      "taxon": [
+        "taxon"
+      ]
+    },
+    "instance_symmetric_link": {
+      "endpoint": [
+        "endpoint"
+      ]
+    },
+    "logical_definition": {
+      "defined_class": [
+        "defined_class"
+      ],
+      "differentia_target": [
+        "differentia_target"
+      ],
+      "genus": [
+        "genus"
+      ]
+    },
+    "never_in_taxon": {
+      "entity_term": [
+        "entity_term"
+      ],
+      "taxon": [
+        "taxon"
+      ]
+    },
+    "part_of": {
+      "part": [
+        "part"
+      ],
+      "whole": [
+        "whole"
+      ]
+    },
+    "sub_class_of": {
+      "subtype": [
+        "subtype"
+      ],
+      "supertype": [
+        "supertype"
+      ]
+    }
+  },
+  "key_attrs": {
+    "case_entity": [
+      "concept_id"
+    ],
+    "causative_agent": [
+      "edge_id"
+    ],
+    "has_part": [
+      "edge_id"
+    ],
+    "in_taxon": [
+      "edge_id"
+    ],
+    "instance_symmetric_link": [
+      "edge_id"
+    ],
+    "logical_definition": [
+      "edge_id"
+    ],
+    "never_in_taxon": [
+      "edge_id"
+    ],
+    "ontology_concept": [
+      "concept_id"
+    ],
+    "part_of": [
+      "edge_id"
+    ],
+    "sub_class_of": [
+      "edge_id"
+    ]
+  },
+  "rbox_rules": {
+    "conditional_owns": [],
+    "irreflexive_relations": [],
+    "asymmetric_relations": [],
+    "acyclic_relations": [
+      {
+        "relation": "part_of",
+        "from_role": "part",
+        "to_role": "whole"
+      }
+    ],
+    "mutually_exclusive_relations": [],
+    "numeric_comparisons": [],
+    "asp_rules": ""
+  },
+  "attribute_projection": {
+    "categorical": [
+      "definition_kind",
+      "epistemic_level",
+      "ontological_kind",
+      "polarity",
+      "provenance_op",
+      "quantifier"
+    ],
+    "presence_only": [],
+    "numeric": [],
+    "dropped_for_asp": [
+      "concept_id",
+      "edge_id",
+      "label",
+      "property_name"
+    ]
+  },
+  "schema_gap_policy": {
+    "classify_unknown_enum_as_gap": true,
+    "classify_missing_owns_as_gap": true,
+    "classify_missing_plays_as_gap": true,
+    "classify_card_upper_as_gap": true,
+    "classify_unknown_type_as_gap": false,
+    "classify_unknown_attr_as_gap": false
+  },
+  "effective_plays_max_cards": {},
+  "owl_import_guards": {
+    "punned_uris": [
+      "ReactomeReaction_R1"
+    ],
+    "inverse_pairs": [
+      [
+        "has_part",
+        "part_of"
+      ]
+    ],
+    "transitive_properties": [
+      "part_of"
+    ],
+    "property_chains": [
+      {
+        "property": "part_of",
+        "chain": [
+          "part_of",
+          "part_of"
+        ]
+      }
+    ],
+    "disjoint_pairs": [
+      [
+        "FacialRegion",
+        "NuclearStructure"
+      ],
+      [
+        "FemaleOrganism",
+        "MaleOrganism"
+      ],
+      [
+        "OilMolecule",
+        "WaterMolecule"
+      ]
+    ],
+    "equivalent_definitions": [
+      {
+        "defined_class": "ViralPneumonia",
+        "genus": [
+          "Pneumonia"
+        ],
+        "restrictions": [
+          {
+            "property": "causative_agent",
+            "target": "Virus",
+            "quantifier": "some"
+          }
+        ]
+      }
+    ],
+    "epistemic_level_attr": "epistemic_level",
+    "quantifier_attr": "quantifier",
+    "provenance_op_attr": "provenance_op",
+    "ontological_kind_attr": "ontological_kind",
+    "polarity_attr": "polarity",
+    "definition_kind_attr": "definition_kind",
+    "inverse_relation_pairs": [
+      {
+        "id": "has_part_vs_part_of_inv",
+        "rel_a": "has_part",
+        "roles_a": [
+          "whole",
+          "part"
+        ],
+        "rel_b": "part_of",
+        "roles_b": [
+          "part",
+          "whole"
+        ],
+        "disposition": "QUARANTINE"
+      }
+    ],
+    "instance_only_relations": [
+      "instance_symmetric_link"
+    ],
+    "quantified_relations": [
+      {
+        "relation": "has_part",
+        "from_role": "whole",
+        "to_role": "part"
+      },
+      {
+        "relation": "part_of",
+        "from_role": "part",
+        "to_role": "whole"
+      }
+    ],
+    "transitive_relations": [
+      "part_of"
+    ],
+    "property_relation_map": {
+      "part_of": {
+        "relation": "part_of",
+        "from_role": "part",
+        "to_role": "whole"
+      },
+      "has_part": {
+        "relation": "has_part",
+        "from_role": "whole",
+        "to_role": "part"
+      },
+      "causative_agent": {
+        "relation": "causative_agent",
+        "from_role": "effect",
+        "to_role": "agent"
+      }
+    },
+    "negative_relations": [
+      "never_in_taxon"
+    ],
+    "never_in_taxon_relation": "never_in_taxon",
+    "in_taxon_relation": "in_taxon",
+    "taxon_subject_role": "entity_term",
+    "taxon_role": "taxon",
+    "is_a_relation": "sub_class_of",
+    "is_a_sub_role": "subtype",
+    "is_a_sup_role": "supertype",
+    "part_of_relation": "part_of",
+    "part_role": "part",
+    "whole_role": "whole",
+    "require_nary_equivalence": true
+  }
+}

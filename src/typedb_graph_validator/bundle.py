@@ -32,14 +32,22 @@ class PolicyBundle:
     attribute_projection: dict[str, list[str]] = field(default_factory=dict)
     schema_gap_policy: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_SCHEMA_GAP_POLICY))
     effective_plays_max_cards: dict[str, dict[str, int]] = field(default_factory=dict)
+    owl_import_guards: dict[str, Any] = field(default_factory=dict)
 
     @property
     def has_cross_edge_asp_rules(self) -> bool:
         """True if Tier 2 Multi-Shot Clingo solving is required for any configured RBox rule."""
+        og = self.owl_import_guards or self.rbox_rules.get("owl_import_guards") or {}
         return bool(
             self.rbox_rules.get("asymmetric_relations")
             or self.rbox_rules.get("mutually_exclusive_relations")
             or (self.rbox_rules.get("asp_rules") or "").strip()
+            or og.get("inverse_relation_pairs")
+            or og.get("quantified_relations")
+            or og.get("property_chains")
+            or og.get("disjoint_pairs")
+            or og.get("never_in_taxon_relation")
+            or og.get("equivalent_definitions")
         )
 
     def verify_schema_hash(self, other_hash: str) -> None:
@@ -63,6 +71,7 @@ class PolicyBundle:
             "attribute_projection": self.attribute_projection,
             "schema_gap_policy": self.schema_gap_policy,
             "effective_plays_max_cards": self.effective_plays_max_cards,
+            "owl_import_guards": self.owl_import_guards,
         }
 
     @classmethod
@@ -88,6 +97,7 @@ class PolicyBundle:
             attribute_projection=dict(data.get("attribute_projection") or {}),
             schema_gap_policy=policy,
             effective_plays_max_cards=plays_max_cards,
+            owl_import_guards=dict(data.get("owl_import_guards") or {}),
         )
 
 

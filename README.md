@@ -37,6 +37,17 @@ Real-time **continuous-import validator, 5-way issue triage, and actionable reso
 - **Persistent SQLite state across restarts (`SQLiteTriageStore`):** Persists `dag_edges`, `unique_values`, and `plays_counts` alongside deferred records, enforcing global DAG acyclicity, `@unique` collision checks, and finite `plays @card(..hi)` limits across process restarts.
 - **Multi-core parallel validation (`PartitionedDeltaGate` / `--workers N`):** Deterministic `crc32` anchor-key partitioning across real `ProcessPoolExecutor` OS workers (Stage 1 parallel entities → Stage 2 anchor-partitioned relations with merged `known_keys` and coordinator global persistent DAG check).
 
+## OWL / OBO 6 Import-Trap Guards (Opt-In via `owl_import_guards`)
+
+When importing OWL/OBO/SNOMED/UMLS concepts as ABox entities inside a TypeDB 3.x n-ary hypergraph, TSV (`extract_owl_import_guards` in `layer2_owl.py` + `policy_bundle.py`) extracts DL metadata directly from RDF/XML `.owl` files (zero JVM overhead) and pins it into `policy_bundle.json`, while TGV enforces all 6 guards in real time (Tier 0 + Multi-Shot Clingo + `clingexplaid` MUS; example in [`examples/owl_import_traps/`](examples/owl_import_traps/)):
+
+1. **Inversion Trap:** Rejects `owl_inverse_materialized` / `ui_nav` on `tbox_class` edges (`tbox_existential_inversion`) and quarantines unconfirmed existential mirror pairs with MUS (`suspected_existential_inversion`).
+2. **Punning Trap:** Rejects `owl:Class` + `owl:NamedIndividual` punned IRIs imported as `individual_instance` or entering instance-only symmetric/inverse relations (`owl_punning_violation`).
+3. **Quantifier Conflation (`some` vs. `only`):** Requires explicit `quantifier` on `tbox_class` edges (`missing_quantifier`) and enforces `allValuesFrom` (`universal_restriction_violation` + MUS) while respecting **trivial satisfaction** when zero edges exist.
+4. **Transitivity & Property-Chain Trap:** Excludes `only`, `ui_nav`, and `owl_inverse_materialized` edges from transitive/DAG relations (`transitive_non_existential_pollution`) and guards `owl:propertyChainAxiom` endpoints against `owl:disjointWith` (`property_chain_disjoint_violation` + MUS).
+5. **Negation & Disjointness Trap:** Rejects polarity mismatches (`negative_axiom_polarity_trap`), disjoint class assertions (`disjoint_class_violation` + MUS), and direct/propagated `never_in_taxon` violations across `is_a` / `part_of` (`never_in_taxon_violation` + MUS).
+6. **Equivalence & Definition Trap:** Rejects flattened `necessary_only` `sub_class_of` imports for `owl:equivalentClass` classes (`flattened_equivalence_loss`), preserves definitions as n-ary `logical_definition` relations, and quarantines instances meeting sufficient conditions without classification (`missing_equivalent_classification` + MUS).
+
 ## Rendered Sample Report (Biomedical Clinical Example)
 
 See the full, unmodified output generated against real SQLite, Clingo + `clingexplaid`, and back-checked live on **TypeDB `3.14.1`** in **[`docs/SAMPLE_REPORT_BIOMEDICAL.md`](docs/SAMPLE_REPORT_BIOMEDICAL.md)** (source data in [`examples/biomedical_clinical/`](examples/biomedical_clinical/)).

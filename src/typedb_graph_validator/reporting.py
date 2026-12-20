@@ -36,6 +36,16 @@ _REJECT_ACTION_MAP: dict[str, str] = {
     "unique_value_collision": "Deduplicate or merge the conflicting entity/relation records sharing the `@unique` attribute value.",
     "plays_card_upper_exceeded": "Remove duplicate role participation for this player, or widen the `plays ... @card(..)` upper bound in the schema (re-validate with TSV).",
     "unresolved_dependency_at_flush": "Ingest the missing referenced entity/relation keys first and re-run TGV, or remove dangling references from the source feed.",
+    "tbox_existential_inversion": "Do not materialize `owl:inverseOf` on TBox existential restrictions (`A subClassOf some R B`). Emit a UI-navigation edge or assert the inverse axiom explicitly in the source ontology.",
+    "owl_punning_violation": "Keep punned OWL 2 IRIs (`owl:Class` + `owl:NamedIndividual`) segregated from instance-only symmetric/inverse relations and tag their `ontological_kind` accurately.",
+    "missing_quantifier": "Tag every `tbox_class` relation with an explicit `quantifier` (`some`, `only`, or `exact`) instead of flattening restrictions into untyped edges.",
+    "universal_restriction_violation": "A universal (`allValuesFrom` / `only`) restriction forbids any filler outside the allowed target class hierarchy. Remove the violating edge or fix the restriction quantifier in the source ontology.",
+    "transitive_non_existential_pollution": "Exclude `only` (`allValuesFrom`), `ui_nav`, and `owl_inverse_materialized` edges from transitive/DAG relations so transitivity never leaks across reversed or universal paths.",
+    "property_chain_disjoint_violation": "Break the invalid `owl:propertyChainAxiom` path or correct the inverted/misdirected link whose composition connects disjoint classes.",
+    "negative_axiom_polarity_trap": "Store negative axioms (e.g. `never_in_taxon`) under dedicated negative relation types with `polarity='negative'`, never under positive relation types.",
+    "disjoint_class_violation": "Resolve the conflicting class assertions so the same instance/concept is not assigned to mutually disjoint OWL classes.",
+    "never_in_taxon_violation": "Remove the conflicting `in_taxon` assertion (or the erroneous `is_a` / `part_of` link propagating the taxon exclusion).",
+    "flattened_equivalence_loss": "Preserve `owl:equivalentClass` conjunctions as an n-ary `logical_definition` (`definition_kind='necessary_and_sufficient'`) instead of flattening them into `necessary_only` `subClassOf` edges.",
 }
 
 
