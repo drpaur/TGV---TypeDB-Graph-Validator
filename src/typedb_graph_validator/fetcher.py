@@ -467,8 +467,9 @@ def commit_accepted_to_typedb(
                     )
                     tx.query("insert\n" + body).resolve()
                 else:
-                    for _rid, q in items:
-                        tx.query(q).resolve()
+                    promises = [tx.query(q) for _rid, q in items]
+                    for p in promises:
+                        p.resolve()
                 tx.commit()
             committed += len(items)
         except Exception as exc:  # noqa: BLE001

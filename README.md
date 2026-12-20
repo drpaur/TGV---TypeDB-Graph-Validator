@@ -6,8 +6,13 @@
 
 Real-time **continuous-import validator, 5-way issue triage, and actionable resolution reporter** for **TypeDB 3.x (TypeQL 3)** — designed as the slim runtime companion to [`typedb-schema-validator` (TSV)](https://github.com/drpaur/TSV---TypeDB-Schema-Validator).
 
-> **Scope Note — TypeDB Native Loader & Engine Checks vs. TGV:**
-> TypeDB 3.x itself natively enforces types, `@abstract` instantiation, `owns`/`plays`/`relates`, value types, `@values`, `@regex`, `@range`, `@key`, `@unique`, and `@card` at write/commit time. TGV still pre-checks those in **Tier 0** for three practical ingestion reasons: **(1) Batch preservation** (1 bad record won't abort a 200–500 record write transaction, and the batched committer bisects engine-level failures down to the single offending record), **(2) 5-way triage instead of a binary DB error** (separating out-of-order `DEFER` parking + auto-replay and systematic `SCHEMA_CHANGE_CANDIDATE` patch synthesis from hard `REJECT`s), and **(3) offline ETL pre-flight**. Beyond TypeDB's native loader/engine, TGV enforces **cross-attribute & conditional invariants** (`conditional_owns`, `numeric_comparisons`), **instance-level RBox reasoning via Multi-Shot Clingo + `clingexplaid` MUS** (context-scoped mutual exclusion → `QUARANTINE`, irreflexivity, asymmetry), **persistent global arbitrary-length DAG acyclicity** across restarts, and **closed-loop TSV schema patch synthesis**.
+> **Scope Note — TypeDB 3.x Native Checks & `typedb loader` vs. TGV:**
+> TypeDB 3.x itself natively enforces types, `@abstract` instantiation, `owns`/`plays`/`relates`, value types, `@values`, `@regex`, `@range`, `@key`, `@unique`, and `@card` at write/commit time. TypeDB's official **`typedb loader`** also provides `--batch-rows` (default `1000`), `--parallel-batches`, resumable `checkpoint.json`, and `rejects.csv` / `rejects.log`.
+>
+> TGV complements rather than replaces them in **three key ways**:
+> 1. **Preventing silent empty-`match` drops:** As documented in TypeDB's own loader guide, when a relation row's `match` references an entity/relation that has not been loaded yet, TypeDB treats the empty `match` as a successful zero-result query — it is **not** written to `rejects.csv` and quietly produces no relation. TGV checks every player key beforehand, parks missing references in **`DEFER`** (SQLite) with `top_blocking_dependencies`, and auto-replays them once dependencies arrive.
+> 2. **Batch preservation & 5-way triage:** Tier 0 pre-flight filters bad records in memory before write transactions, separates systematic **`SCHEMA_CHANGE_CANDIDATE`** gaps (synthesizing a deduplicated `proposed_schema_patch.tql` for TSV back-checking) from hard **`REJECT`**s, and bisects any engine-level batch failure down to the single offending record.
+> 3. **Invariants TypeDB cannot enforce natively:** cross-attribute & conditional rules (`conditional_owns`, `numeric_comparisons`), **instance-level RBox reasoning via Multi-Shot Clingo + `clingexplaid` MUS** (context-scoped mutual exclusion → `QUARANTINE`, irreflexivity, asymmetry), and **persistent global arbitrary-length DAG acyclicity** across restarts.
 
 ## Two-Pipeline Architecture (TSV → TGV → TSV)
 
@@ -28,7 +33,7 @@ Real-time **continuous-import validator, 5-way issue triage, and actionable reso
 ## High-Throughput & Persistent Runtime Features (P0 + P1)
 
 - **Batched disjunctive pair `READ` (`TypeDBNeighborhoodFetcher`):** Queries candidate RBox conflicts across live TypeDB using chunked disjunctive `{ $k1 == ...; $k2 == ...; } or ...;` reads (`pair_chunk_size=50`) instead of N+1 per-record queries, tracking `read_tx_count`.
-- **Batched idempotent commits (`commit_accepted_to_typedb`):** Writes accepted records using TypeQL 3 idempotent `put` (or `insert` with `--no-idempotent`) in chunks of `--write-batch-size` (default `200`), automatically bisecting any failing chunk down to the single offending record.
+- **Batched idempotent commits (`commit_accepted_to_typedb`):** Writes accepted records using TypeQL 3 idempotent `put` (or `insert` with `--no-idempotent`) in chunks of `--write-batch-size` (default `200`) with TypeDB 3's official **pipelined-promise batching** inside `TransactionType.WRITE` transactions, automatically bisecting any failing chunk down to the single offending record.
 - **Persistent SQLite state across restarts (`SQLiteTriageStore`):** Persists `dag_edges`, `unique_values`, and `plays_counts` alongside deferred records, enforcing global DAG acyclicity, `@unique` collision checks, and finite `plays @card(..hi)` limits across process restarts.
 - **Multi-core parallel validation (`PartitionedDeltaGate` / `--workers N`):** Deterministic `crc32` anchor-key partitioning across real `ProcessPoolExecutor` OS workers (Stage 1 parallel entities → Stage 2 anchor-partitioned relations with merged `known_keys` and coordinator global persistent DAG check).
 
