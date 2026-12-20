@@ -26,7 +26,17 @@ Real-time **continuous-import validator, 5-way issue triage, and actionable reso
 
 ### 1. Install
 
+Install directly from GitHub:
+
 ```bash
+pip install git+https://github.com/drpaur/TGV---TypeDB-Graph-Validator.git
+```
+
+Or clone and install in editable development mode:
+
+```bash
+git clone https://github.com/drpaur/TGV---TypeDB-Graph-Validator.git
+cd TGV---TypeDB-Graph-Validator
 pip install -e ".[dev]"
 ```
 

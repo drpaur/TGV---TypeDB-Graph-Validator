@@ -42,6 +42,11 @@ dev = [
 tgv-validator = "typedb_graph_validator.cli:main"
 typedb-graph-validator = "typedb_graph_validator.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/drpaur/TGV---TypeDB-Graph-Validator"
+Repository = "https://github.com/drpaur/TGV---TypeDB-Graph-Validator"
+Issues = "https://github.com/drpaur/TGV---TypeDB-Graph-Validator/issues"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
