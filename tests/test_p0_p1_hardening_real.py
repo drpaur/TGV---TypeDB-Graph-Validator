@@ -1314,3 +1314,114 @@ def test_finding3b_parallel_plays_upper_bound_non_anchor_role(tmp_path: Path, wo
             assert rep["counts"]["accepted"] == 7
             assert rep["counts"]["rejected"] == 2
             assert any(it["code"] == "plays_card_upper_exceeded" and it["affected_count"] == 2 for it in rep["resolution_playbook"])
+
+
+@pytest.mark.parametrize("workers", [1, 4, 8])
+def test_finding4_valid_subtype_narrowing_enforced_parent_vs_subtype(tmp_path: Path, workers: int) -> None:
+    bundle = PolicyBundle.from_dict(
+        {
+            "bundle_version": "1.0",
+            "schema_hash": "f4_narrow_hash",
+            "types": {
+                "id": {"kind": "attribute", "abstract": False, "sub": None, "ancestors": ["id"], "value_type": "string"},
+                "tag": {"kind": "attribute", "abstract": False, "sub": None, "ancestors": ["tag"], "value_type": "string"},
+                "parent_e": {"kind": "entity", "abstract": False, "sub": None, "ancestors": ["parent_e"], "plays": ["parent_link:end"]},
+                "child_e": {"kind": "entity", "abstract": False, "sub": "parent_e", "ancestors": ["child_e", "parent_e"], "plays": ["parent_link:end"]},
+                "parent_link": {"kind": "relation", "abstract": False, "sub": None, "ancestors": ["parent_link"]},
+                "child_link": {"kind": "relation", "abstract": False, "sub": "parent_link", "ancestors": ["child_link", "parent_link"]},
+            },
+            "effective_owns": {
+                "parent_e": {
+                    "id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"},
+                    "tag": {"card": "0..", "min_card": 0, "max_card": None, "key": False, "unique": False, "value_type": "string"},
+                },
+                "child_e": {
+                    "id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"},
+                    "tag": {"card": "1..1", "min_card": 1, "max_card": 1, "key": False, "unique": False, "value_type": "string"},
+                },
+                "parent_link": {"id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"}},
+                "child_link": {"id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"}},
+            },
+            "effective_roles": {
+                "parent_link": {"end": {"declaring_rel": "parent_link", "overrides": None, "min_card": 0, "max_card": None, "allowed_players": ["parent_e", "child_e"]}},
+                "child_link": {"end": {"declaring_rel": "child_link", "overrides": None, "min_card": 1, "max_card": 1, "allowed_players": ["parent_e", "child_e"]}},
+            },
+            "role_ancestors": {"parent_link": {"end": ["end"]}, "child_link": {"end": ["end"]}},
+            "key_attrs": {"parent_e": ["id"], "child_e": ["id"], "parent_link": ["id"], "child_link": ["id"]},
+            "effective_plays_max_cards": {"child_e": {"parent_link:end": 1}},
+            "effective_plays_min_cards": {"child_e": {"parent_link:end": 1}},
+        }
+    )
+    bp = tmp_path / f"f4_b_w{workers}.json"
+    bp.write_text(json.dumps(bundle.to_dict()), encoding="utf-8")
+
+    def _run(tag: str, recs: list[dict]) -> tuple[int, dict]:
+        sp = tmp_path / f"f4_{tag}_w{workers}.jsonl"
+        op = tmp_path / f"f4_{tag}_w{workers}.json"
+        sp.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+        rc = tgv_main(["--policy-bundle", str(bp), "--ingest-jsonl", str(sp), "--workers", str(workers), "--read-only", "--format", "json", "--json-output", str(op), "--quiet"])
+        return rc, json.loads(op.read_text(encoding="utf-8"))
+
+    # Concrete parent instance allows 0 or 2 owns, 0 or 2 relates, 0 or 2 plays -> ACCEPT
+    rc_p, rp = _run(
+        "parent_ok",
+        [
+            {"id": "p0", "kind": "entity", "type": "parent_e", "attrs": {"id": "P0"}},
+            {"id": "p2", "kind": "entity", "type": "parent_e", "attrs": {"id": "P2", "tag": ["a", "b"]}},
+            {"id": "pl0", "kind": "relation", "type": "parent_link", "attrs": {"id": "PL0"}, "roles": {}},
+            {"id": "pl1", "kind": "relation", "type": "parent_link", "attrs": {"id": "PL1"}, "roles": {"end": ["P0", "P2"]}},
+            {"id": "pl2", "kind": "relation", "type": "parent_link", "attrs": {"id": "PL2"}, "roles": {"end": "P0"}},
+        ],
+    )
+    assert rc_p == 0 and rp["counts"]["accepted"] == 5 and rp["counts"]["rejected"] == 0 and rp["counts"]["schema_change_candidates"] == 0
+
+    # Concrete subtype instance with exactly 1 owns, 1 relates, 1 plays -> ACCEPT
+    rc_cok, rcok = _run(
+        "child_ok",
+        [
+            {"id": "c1", "kind": "entity", "type": "child_e", "attrs": {"id": "C1", "tag": "t"}},
+            {"id": "pl_c1", "kind": "relation", "type": "parent_link", "attrs": {"id": "PLC1"}, "roles": {"end": "C1"}},
+            {"id": "cl_ok", "kind": "relation", "type": "child_link", "attrs": {"id": "CLOK"}, "roles": {"end": "C1"}},
+        ],
+    )
+    assert rc_cok == 0 and rcok["counts"]["accepted"] == 3 and rcok["counts"]["rejected"] == 0 and rcok["counts"]["schema_change_candidates"] == 0
+
+    # Subtype owns: 0 -> REJECT missing_mandatory_attribute; 2 -> SCHEMA_CHANGE_CANDIDATE card_upper_exceeded
+    rc_o0, ro0 = _run("o0", [{"id": "co0", "kind": "entity", "type": "child_e", "attrs": {"id": "CO0"}}])
+    assert rc_o0 == 1 and any(it["code"] == "missing_mandatory_attribute" for it in ro0["resolution_playbook"])
+    rc_o2, ro2 = _run(
+        "o2",
+        [
+            {"id": "co2", "kind": "entity", "type": "child_e", "attrs": {"id": "CO2", "tag": ["a", "b"]}},
+        ],
+    )
+    assert rc_o2 == 0 and ro2["counts"]["schema_change_candidates"] == 1
+    assert any(p["signature"] == "card_upper_exceeded:child_e:tag" for p in ro2["schema_gap_proposals"])
+
+    # Subtype relates: 0 -> REJECT missing_mandatory_role; 2 -> SCHEMA_CHANGE_CANDIDATE role_card_upper_exceeded
+    rc_r0, rr0 = _run("r0", [{"id": "cr0", "kind": "relation", "type": "child_link", "attrs": {"id": "CR0"}, "roles": {}}])
+    assert rc_r0 == 1 and any(it["code"] == "missing_mandatory_role" for it in rr0["resolution_playbook"])
+    rc_r2, rr2 = _run(
+        "r2",
+        [
+            {"id": "px", "kind": "entity", "type": "parent_e", "attrs": {"id": "PX"}},
+            {"id": "py", "kind": "entity", "type": "parent_e", "attrs": {"id": "PY"}},
+            {"id": "cr2", "kind": "relation", "type": "child_link", "attrs": {"id": "CR2"}, "roles": {"end": ["PX", "PY"]}},
+        ],
+    )
+    assert rc_r2 == 0 and rr2["counts"]["schema_change_candidates"] == 1
+    assert any(p["signature"] == "role_card_upper_exceeded:child_link:end" for p in rr2["schema_gap_proposals"])
+
+    # Subtype plays: 0 -> REJECT plays_card_lower_not_met; 2 -> SCHEMA_CHANGE_CANDIDATE plays_card_upper_exceeded
+    rc_p0, rp0 = _run("p0", [{"id": "cp0", "kind": "entity", "type": "child_e", "attrs": {"id": "CP0", "tag": "t"}}])
+    assert rc_p0 == 1 and any(it["code"] == "plays_card_lower_not_met" for it in rp0["resolution_playbook"])
+    rc_p2, rp2 = _run(
+        "p2",
+        [
+            {"id": "cp2", "kind": "entity", "type": "child_e", "attrs": {"id": "CP2", "tag": "t"}},
+            {"id": "pa", "kind": "relation", "type": "parent_link", "attrs": {"id": "PA"}, "roles": {"end": "CP2"}},
+            {"id": "pb", "kind": "relation", "type": "parent_link", "attrs": {"id": "PB"}, "roles": {"end": "CP2"}},
+        ],
+    )
+    assert rc_p2 == 0 and rp2["counts"]["schema_change_candidates"] == 1
+    assert any(it["code"] == "plays_card_upper_exceeded" for it in rp2["resolution_playbook"])
