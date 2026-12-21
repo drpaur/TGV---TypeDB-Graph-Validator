@@ -26,7 +26,7 @@ from typedb_graph_validator.models import (
     TriageDisposition,
     TriagedRecord,
 )
-from typedb_graph_validator.reporting import GraphValidationReport, build_resolution_playbook
+from typedb_graph_validator.reporting import GraphValidationReport, StreamingIssueStats, build_resolution_playbook
 from typedb_graph_validator.store import InMemoryTriageStore, SQLiteTriageStore, TriageStore
 
 
@@ -45,6 +45,41 @@ _SUPPORTED_OWL_CENSUS_FORMS: frozenset[str] = frozenset(
         "inverse_of_axioms",
         "transitive_properties",
         "property_chain_axioms",
+    }
+)
+
+_REQUIRED_OWL_CENSUS_KEYS: frozenset[str] = frozenset(
+    {
+        "gci_axioms",
+        "nested_anonymous_fillers",
+        "cardinality_restrictions",
+        "has_value_restrictions",
+        "has_self_restrictions",
+        "complement_of_axioms",
+        "union_of_axioms",
+        "one_of_axioms",
+        "annotated_axioms",
+        "subclass_restrictions",
+        "equivalent_class_axioms",
+        "equivalent_named_class",
+        "disjoint_with_axioms",
+        "all_disjoint_classes",
+        "disjoint_union_of",
+        "punned_uris",
+        "inverse_of_axioms",
+        "transitive_properties",
+        "symmetric_properties",
+        "asymmetric_properties",
+        "reflexive_properties",
+        "irreflexive_properties",
+        "functional_properties",
+        "inverse_functional_properties",
+        "property_chain_axioms",
+        "property_disjoint_with",
+        "negative_property_assertions",
+        "has_key",
+        "object_inverse_of",
+        "unrecognized_owl_elements",
     }
 )
 
@@ -250,13 +285,28 @@ class DeltaGate:
                 "Use declarative rules (conditional_owns, forbidden_values, mutually_exclusive_relations, etc.) instead."
             )
 
-        # P0-4: forbidden_values declarative rules
+        # P0-4: forbidden_values declarative rules (fail fast on bad owner, attr, ownership, or empty values)
         self._forbidden_vals_by_type: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for rule in rbox.get("forbidden_values") or []:
+        for idx_fv, rule in enumerate(rbox.get("forbidden_values") or []):
+            if not isinstance(rule, dict):
+                raise ValueError(f"forbidden_values[{idx_fv}]: rule must be a mapping.")
+            fv_id = str(rule.get("id") or f"forbidden_values[{idx_fv}]")
             owner = str(rule.get("owner") or "")
-            if owner:
-                for ct in self._concrete_subtypes.get(owner, []):
-                    self._forbidden_vals_by_type[ct].append(rule)
+            attr = str(rule.get("attr") or "")
+            vals = rule.get("values")
+            if not owner or owner not in bundle.types or bundle.types[owner].get("kind") not in ("entity", "relation"):
+                raise ValueError(f"forbidden_values '{fv_id}': unknown owner '{owner}'.")
+            if not attr or attr not in bundle.types or bundle.types[attr].get("kind") != "attribute":
+                raise ValueError(f"forbidden_values '{fv_id}': unknown attribute '{attr}'.")
+            if not isinstance(vals, list) or len(vals) == 0:
+                raise ValueError(f"forbidden_values '{fv_id}': 'values' must be a non-empty list.")
+            csubs = self._concrete_subtypes.get(owner, [])
+            if not any(attr in (bundle.effective_owns.get(ct) or {}) for ct in csubs):
+                raise ValueError(
+                    f"forbidden_values '{fv_id}': attribute '{attr}' is not owned by '{owner}' or any concrete subtype."
+                )
+            for ct in csubs:
+                self._forbidden_vals_by_type[ct].append(rule)
 
         # P1: Configure lean rule-scoped retention on InMemoryNeighborhoodFetcher (avoids unbounded RAM growth)
         if isinstance(self.fetcher, InMemoryNeighborhoodFetcher):
@@ -519,14 +569,21 @@ class DeltaGate:
                     _check_role(str(ch["rel_2"]), str(ch.get("r2_from") or "part"))
                     _check_role(str(ch["rel_2"]), str(ch.get("r2_to") or "whole"))
 
-            # P0-3: Fail-closed strict_unknown_owl_forms check (missing/null census = error; unrecognized NEVER allowlistable!)
+            # P0-3: Fail-closed strict_unknown_owl_forms check (missing/null/incomplete census = error; unrecognized NEVER allowlistable!)
             if self._owl_strict_unknown_forms:
                 if "owl_axiom_census" not in og or og["owl_axiom_census"] is None:
                     raise ValueError(
                         "strict_unknown_owl_forms: census missing in policy bundle (bundle built without --owl?)."
                     )
                 census = og["owl_axiom_census"]
-                unrec_cnt = int(census.get("unrecognized_owl_elements", 0))
+                if not isinstance(census, dict):
+                    raise ValueError("strict_unknown_owl_forms: owl_axiom_census must be a JSON object.")
+                missing_keys = sorted(_REQUIRED_OWL_CENSUS_KEYS - set(census.keys()))
+                if missing_keys:
+                    raise ValueError(
+                        f"strict_unknown_owl_forms: incomplete census in policy bundle (missing keys: {missing_keys})."
+                    )
+                unrec_cnt = int(census["unrecognized_owl_elements"])
                 if unrec_cnt > 0:
                     unrec_detail = og.get("owl_axiom_census_unrecognized") or {"unrecognized_owl_elements": unrec_cnt}
                     raise ValueError(
@@ -558,7 +615,11 @@ class DeltaGate:
             if self._owl_uri_attr:
                 self._proj_categorical.add(self._owl_uri_attr)
         self._onto_kind_by_key: dict[str, str] = {}
-        self._owl_history_records: dict[str, DeltaRecord] = {}
+        self._owl_guard_needs_2hop: bool = bool(
+            og.get("property_chains")
+            or (self._owl_never_taxon_rel and self._owl_is_a_rel)
+            or (self._owl_in_taxon_rel and self._owl_is_a_rel)
+        )
         self._owl_guard_rel_types: set[str] = set()
         if og:
             for rn in (
@@ -1994,27 +2055,33 @@ class DeltaGate:
                         if kvals:
                             self._onto_kind_by_key[rec.key_value] = str(kvals[0])
 
-        deferred_pending: list[DeltaRecord] = []
+        deferred_pending: list[tuple[DeltaRecord, TriagedRecord, SchemaGapProposal | None]] = []
+        rel_keys_added = False
         for rec in relations:
             tr, prop = self._validate_single_tier0(rec, known_keys)
             if tr is not None:
                 if tr.disposition == TriageDisposition.DEFER:
-                    deferred_pending.append(rec)
+                    deferred_pending.append((rec, tr, prop))
                 else:
                     _handle_triage(tr, prop)
             else:
                 survivors.append(rec)
                 if rec.key_value:
                     known_keys[rec.key_value] = rec.type_name
+                    rel_keys_added = True
 
-        for rec in deferred_pending:
-            tr, prop = self._validate_single_tier0(rec, known_keys)
-            if tr is not None:
+        if rel_keys_added:
+            for rec, _tr, _prop in deferred_pending:
+                tr, prop = self._validate_single_tier0(rec, known_keys)
+                if tr is not None:
+                    _handle_triage(tr, prop)
+                else:
+                    survivors.append(rec)
+                    if rec.key_value:
+                        known_keys[rec.key_value] = rec.type_name
+        else:
+            for _rec, tr, prop in deferred_pending:
                 _handle_triage(tr, prop)
-            else:
-                survivors.append(rec)
-                if rec.key_value:
-                    known_keys[rec.key_value] = rec.type_name
 
         # P1 Pre-check 0: @key payload conflict detection (exact copy = idempotent ACCEPT; different payload = REJECT!)
         batch_hashes: dict[str, str] = {}
@@ -2230,12 +2297,18 @@ class DeltaGate:
         if survivors and self.bundle.has_cross_edge_asp_rules:
             rel_survivors = [r for r in survivors if r.kind == "relation"]
             db_neighbors = self.fetcher.fetch_rule_neighbors(self.bundle, rel_survivors) if rel_survivors else []
-            if self._owl_guards and self._owl_history_records:
-                seen_nb = {r.record_id for r in db_neighbors} | {r.record_id for r in survivors}
-                for hrec in self._owl_history_records.values():
-                    if hrec.record_id not in seen_nb:
-                        db_neighbors.append(hrec)
-                        seen_nb.add(hrec.record_id)
+            if self._owl_guards and rel_survivors and hasattr(self.store, "fetch_owl_guard_neighbors"):
+                batch_pkeys: set[str] = set()
+                for r in rel_survivors:
+                    for pkeys in r.roles.values():
+                        batch_pkeys.update(pkeys)
+                if batch_pkeys:
+                    seen_nb = {r.record_id for r in db_neighbors} | {r.record_id for r in survivors}
+                    hops = 2 if self._owl_guard_needs_2hop else 1
+                    for hrec in self.store.fetch_owl_guard_neighbors(batch_pkeys, hops=hops):
+                        if hrec.record_id not in seen_nb:
+                            db_neighbors.append(hrec)
+                            seen_nb.add(hrec.record_id)
             asp_t0 = time.perf_counter()
             ctl = self._ensure_clingo()
             self._batch_counter += 1
@@ -2296,6 +2369,7 @@ class DeltaGate:
 
         newly_accepted_keys: list[tuple[str, str]] = []
         accepted_recs: list[DeltaRecord] = []
+        new_owl_guard_recs: list[DeltaRecord] = []
         for rec in survivors:
             if rec.record_id in tier2_rejected:
                 _handle_triage(tier2_rejected[rec.record_id], None)
@@ -2314,7 +2388,10 @@ class DeltaGate:
                 if rec.key_value:
                     newly_accepted_keys.append((rec.key_value, rec.type_name))
                 if self._owl_guards and rec.kind == "relation" and rec.type_name in self._owl_guard_rel_types:
-                    self._owl_history_records[rec.record_id] = rec
+                    new_owl_guard_recs.append(rec)
+
+        if new_owl_guard_recs and hasattr(self.store, "record_owl_guard_edges"):
+            self.store.record_owl_guard_edges(new_owl_guard_recs)
 
         new_key_hashes = [
             (r.key_value, batch_hashes[r.key_value] if r.key_value in batch_hashes else _canonical_payload_hash(r))
@@ -2470,9 +2547,19 @@ def run_graph_validation(
         raise ValueError("--read-only cannot be combined with --commit-live.")
     if read_only and flush_deferred:
         raise ValueError("--read-only cannot be combined with --flush-deferred.")
+    if store is None and read_only and not retain_accepted and export_dir is None:
+        store = InMemoryTriageStore(retain_records=False)
     gate = DeltaGate(bundle, store=store, fetcher=fetcher, read_only=read_only)
 
     agg = GateVerdict(batch_id="all", schema_hash=bundle.schema_hash)
+    issue_stats: StreamingIssueStats | None = None
+    if not retain_accepted:
+        agg.accepted_count = 0
+        agg.replayed_count = 0
+        agg.rejected_count = 0
+        agg.quarantined_count = 0
+        agg.schema_candidates_count = 0
+        issue_stats = StreamingIssueStats()
     t_start = time.perf_counter()
     batches_processed = 0
     total_input = 0
@@ -2491,19 +2578,34 @@ def run_graph_validation(
         if retain_accepted:
             agg.accepted.extend(v.accepted)
             agg.replayed_verdicts.extend(v.replayed_verdicts)
+            agg.quarantined.extend(v.quarantined)
+            agg.schema_candidates.extend(v.schema_candidates)
+            agg.rejected.extend(v.rejected)
         else:
+            assert issue_stats is not None
             agg.accepted_count = (agg.accepted_count or 0) + v.total_accepted
             agg.replayed_count = (agg.replayed_count or 0) + v.total_replayed
-        agg.quarantined.extend(v.quarantined)
-        agg.schema_candidates.extend(v.schema_candidates)
-        agg.rejected.extend(v.rejected)
+            agg.quarantined_count = (agg.quarantined_count or 0) + v.total_quarantined
+            agg.schema_candidates_count = (agg.schema_candidates_count or 0) + v.total_schema_candidates
+            agg.rejected_count = (agg.rejected_count or 0) + v.total_rejected
+            for tr in v.rejected:
+                issue_stats.add_rejected(tr)
+            for tr in v.quarantined:
+                issue_stats.add_quarantined(tr)
         if commit_live_callback is not None and v.accepted:
             c_ok, c_errs = commit_live_callback(v.accepted)
             total_committed += c_ok
             commit_errors.extend(c_errs)
 
     if flush_deferred:
-        agg.rejected.extend(gate.flush_deferred())
+        flushed_rej = gate.flush_deferred()
+        if retain_accepted:
+            agg.rejected.extend(flushed_rej)
+        else:
+            assert issue_stats is not None
+            agg.rejected_count = (agg.rejected_count or 0) + len(flushed_rej)
+            for tr in flushed_rej:
+                issue_stats.add_rejected(tr)
     else:
         still_deferred = gate.store.counts().get("deferred", 0)
         if retain_accepted:
@@ -2548,6 +2650,7 @@ def run_graph_validation(
         top_deps,
         schema_hint=schema_hint,
         export_dir=exp_hint,
+        issue_stats=issue_stats,
     )
     return GraphValidationReport(
         schema_hash=bundle.schema_hash,

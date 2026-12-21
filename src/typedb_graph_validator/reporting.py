@@ -53,6 +53,65 @@ _REJECT_ACTION_MAP: dict[str, str] = {
 }
 
 
+class StreamingIssueStats:
+    """Bounded-memory aggregator for REJECT and QUARANTINE report playbooks."""
+
+    def __init__(self) -> None:
+        self.rej_counts: dict[str, int] = defaultdict(int)
+        self.rej_samples: dict[str, list[str]] = defaultdict(list)
+        self.rej_first_detail: dict[str, str] = {}
+        self.rej_first_mus: dict[str, list[str]] = {}
+        self.q_counts: dict[str, int] = defaultdict(int)
+        self.q_samples: dict[str, list[str]] = defaultdict(list)
+        self.q_first_detail: dict[str, str] = {}
+        self.q_first_mus: dict[str, list[str]] = {}
+        self.q_first_conflicts: dict[str, list[str]] = {}
+
+    def add_rejected_summary(
+        self,
+        reason_code: str,
+        record_id: str,
+        detail: str,
+        mus: list[str] | None = None,
+    ) -> None:
+        self.rej_counts[reason_code] += 1
+        samples = self.rej_samples[reason_code]
+        if len(samples) < 5:
+            samples.append(record_id)
+        if reason_code not in self.rej_first_detail:
+            self.rej_first_detail[reason_code] = detail
+            self.rej_first_mus[reason_code] = list(mus or [])
+
+    def add_quarantined_summary(
+        self,
+        rule_or_code: str,
+        record_id: str,
+        detail: str,
+        conflicting_ids: list[str] | None = None,
+        mus: list[str] | None = None,
+    ) -> None:
+        self.q_counts[rule_or_code] += 1
+        samples = self.q_samples[rule_or_code]
+        if len(samples) < 5:
+            samples.append(record_id)
+        if rule_or_code not in self.q_first_detail:
+            self.q_first_detail[rule_or_code] = detail
+            self.q_first_conflicts[rule_or_code] = list(conflicting_ids or [])
+            self.q_first_mus[rule_or_code] = list(mus or [])
+
+    def add_rejected(self, tr: TriagedRecord) -> None:
+        self.add_rejected_summary(tr.reason_code, tr.record.record_id, tr.detail, tr.mus)
+
+    def add_quarantined(self, tr: TriagedRecord) -> None:
+        self.add_quarantined_summary(
+            tr.rule_id or tr.reason_code,
+            tr.record.record_id,
+            tr.detail,
+            tr.conflicting_ids,
+            tr.mus,
+        )
+
+
 def build_resolution_playbook(
     verdict: GateVerdict,
     proposals: list[SchemaGapProposal],
@@ -60,34 +119,58 @@ def build_resolution_playbook(
     *,
     schema_hint: str = "<schema_dir>",
     export_dir: str = "<export_dir>",
+    issue_stats: StreamingIssueStats | None = None,
 ) -> list[ResolutionItem]:
     """Build grouped, actionable remediation items covering all 4 non-ACCEPT triage buckets."""
     items: list[ResolutionItem] = []
 
     # 1. REJECT groups
-    rej_by_code: dict[str, list[TriagedRecord]] = defaultdict(list)
-    for tr in verdict.rejected:
-        rej_by_code[tr.reason_code].append(tr)
-    for code, recs in sorted(rej_by_code.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-        action = _REJECT_ACTION_MAP.get(code)
-        if action is None and code.startswith("rbox_"):
-            action = "Inspect the conflicting record pair and decoded MUS trace; fix the invalid edge in the source feed or revise the RBox rule if too strict."
-        elif action is None:
-            action = "Review the rejected payload in `rejected.jsonl` and correct the offending field or relation before re-ingesting."
-        evidence = [recs[0].detail]
-        if recs[0].mus:
-            evidence.append("MUS: " + "; ".join(recs[0].mus[:8]))
-        items.append(
-            ResolutionItem(
-                category="REJECT",
-                code=code,
-                affected_count=len(recs),
-                summary=f"{len(recs)} record(s) rejected due to `{code}`.",
-                recommended_action=action,
-                sample_record_ids=[r.record.record_id for r in recs[:5]],
-                evidence=evidence,
+    if issue_stats is not None:
+        for code, cnt in sorted(issue_stats.rej_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            action = _REJECT_ACTION_MAP.get(code)
+            if action is None and code.startswith("rbox_"):
+                action = "Inspect the conflicting record pair and decoded MUS trace; fix the invalid edge in the source feed or revise the RBox rule if too strict."
+            elif action is None:
+                action = "Review the rejected payload in `rejected.jsonl` and correct the offending field or relation before re-ingesting."
+            evidence = [issue_stats.rej_first_detail.get(code, "")]
+            mus0 = issue_stats.rej_first_mus.get(code) or []
+            if mus0:
+                evidence.append("MUS: " + "; ".join(mus0[:8]))
+            items.append(
+                ResolutionItem(
+                    category="REJECT",
+                    code=code,
+                    affected_count=cnt,
+                    summary=f"{cnt} record(s) rejected due to `{code}`.",
+                    recommended_action=action,
+                    sample_record_ids=list(issue_stats.rej_samples.get(code, [])),
+                    evidence=evidence,
+                )
             )
-        )
+    else:
+        rej_by_code: dict[str, list[TriagedRecord]] = defaultdict(list)
+        for tr in verdict.rejected:
+            rej_by_code[tr.reason_code].append(tr)
+        for code, recs in sorted(rej_by_code.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            action = _REJECT_ACTION_MAP.get(code)
+            if action is None and code.startswith("rbox_"):
+                action = "Inspect the conflicting record pair and decoded MUS trace; fix the invalid edge in the source feed or revise the RBox rule if too strict."
+            elif action is None:
+                action = "Review the rejected payload in `rejected.jsonl` and correct the offending field or relation before re-ingesting."
+            evidence = [recs[0].detail]
+            if recs[0].mus:
+                evidence.append("MUS: " + "; ".join(recs[0].mus[:8]))
+            items.append(
+                ResolutionItem(
+                    category="REJECT",
+                    code=code,
+                    affected_count=len(recs),
+                    summary=f"{len(recs)} record(s) rejected due to `{code}`.",
+                    recommended_action=action,
+                    sample_record_ids=[r.record.record_id for r in recs[:5]],
+                    evidence=evidence,
+                )
+            )
 
     # 2. DEFER (out-of-order / missing dependencies)
     if verdict.total_deferred or top_blocking_deps:
@@ -109,29 +192,53 @@ def build_resolution_playbook(
         )
 
     # 3. QUARANTINE (epistemic / empirical conflicts)
-    q_by_rule: dict[str, list[TriagedRecord]] = defaultdict(list)
-    for tr in verdict.quarantined:
-        q_by_rule[tr.rule_id or tr.reason_code].append(tr)
-    for rid, recs in sorted(q_by_rule.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-        evidence = [recs[0].detail]
-        if recs[0].conflicting_ids:
-            evidence.append("Conflicts with: " + ", ".join(recs[0].conflicting_ids[:5]))
-        if recs[0].mus:
-            evidence.append("MUS: " + "; ".join(recs[0].mus[:8]))
-        items.append(
-            ResolutionItem(
-                category="QUARANTINE",
-                code=rid,
-                affected_count=len(recs),
-                summary=f"{len(recs)} record(s) quarantined by rule `{rid}` (structurally valid, conflicting assertion).",
-                recommended_action=(
-                    "Do NOT drop blindly: adjudicate in curation by qualifying context attributes, "
-                    "linking explicit contradiction/refutation relations, or updating the superseded assertion."
-                ),
-                sample_record_ids=[r.record.record_id for r in recs[:5]],
-                evidence=evidence,
+    if issue_stats is not None:
+        for rid, cnt in sorted(issue_stats.q_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            evidence = [issue_stats.q_first_detail.get(rid, "")]
+            conf0 = issue_stats.q_first_conflicts.get(rid) or []
+            if conf0:
+                evidence.append("Conflicts with: " + ", ".join(conf0[:5]))
+            mus0 = issue_stats.q_first_mus.get(rid) or []
+            if mus0:
+                evidence.append("MUS: " + "; ".join(mus0[:8]))
+            items.append(
+                ResolutionItem(
+                    category="QUARANTINE",
+                    code=rid,
+                    affected_count=cnt,
+                    summary=f"{cnt} record(s) quarantined by rule `{rid}` (structurally valid, conflicting assertion).",
+                    recommended_action=(
+                        "Do NOT drop blindly: adjudicate in curation by qualifying context attributes, "
+                        "linking explicit contradiction/refutation relations, or updating the superseded assertion."
+                    ),
+                    sample_record_ids=list(issue_stats.q_samples.get(rid, [])),
+                    evidence=evidence,
+                )
             )
-        )
+    else:
+        q_by_rule: dict[str, list[TriagedRecord]] = defaultdict(list)
+        for tr in verdict.quarantined:
+            q_by_rule[tr.rule_id or tr.reason_code].append(tr)
+        for rid, recs in sorted(q_by_rule.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            evidence = [recs[0].detail]
+            if recs[0].conflicting_ids:
+                evidence.append("Conflicts with: " + ", ".join(recs[0].conflicting_ids[:5]))
+            if recs[0].mus:
+                evidence.append("MUS: " + "; ".join(recs[0].mus[:8]))
+            items.append(
+                ResolutionItem(
+                    category="QUARANTINE",
+                    code=rid,
+                    affected_count=len(recs),
+                    summary=f"{len(recs)} record(s) quarantined by rule `{rid}` (structurally valid, conflicting assertion).",
+                    recommended_action=(
+                        "Do NOT drop blindly: adjudicate in curation by qualifying context attributes, "
+                        "linking explicit contradiction/refutation relations, or updating the superseded assertion."
+                    ),
+                    sample_record_ids=[r.record.record_id for r in recs[:5]],
+                    evidence=evidence,
+                )
+            )
 
     # 4. SCHEMA_CHANGE_CANDIDATE proposals
     for prop in proposals:
@@ -175,16 +282,16 @@ class GraphValidationReport:
 
     @property
     def overall_status(self) -> str:
-        if self.missing_live_types or self.verdict.rejected:
+        if self.missing_live_types or self.verdict.total_rejected or self.verdict.stats.get("mus_errors"):
             return "FAIL"
-        if self.verdict.quarantined or self.verdict.schema_candidates or self.verdict.total_deferred:
+        if self.verdict.total_quarantined or self.verdict.total_schema_candidates or self.verdict.total_deferred:
             return "WARN"
         return "PASS"
 
     def exit_code(self, *, strict: bool = False) -> int:
-        if self.missing_live_types or self.verdict.rejected:
+        if self.missing_live_types or self.verdict.total_rejected or self.verdict.stats.get("mus_errors"):
             return 1
-        if strict and (self.verdict.quarantined or self.verdict.schema_candidates):
+        if strict and (self.verdict.total_quarantined or self.verdict.total_schema_candidates):
             return 1
         return 0
 
@@ -200,9 +307,9 @@ class GraphValidationReport:
                 "input_records": int(self.verdict.stats.get("input_records", 0)),
                 "accepted": self.verdict.total_accepted,
                 "deferred": self.verdict.total_deferred,
-                "quarantined": len(self.verdict.quarantined),
-                "schema_change_candidates": len(self.verdict.schema_candidates),
-                "rejected": len(self.verdict.rejected),
+                "quarantined": self.verdict.total_quarantined,
+                "schema_change_candidates": self.verdict.total_schema_candidates,
+                "rejected": self.verdict.total_rejected,
                 "replayed": self.verdict.total_replayed,
                 "schema_gap_proposals": len(self.proposals),
             },
@@ -237,9 +344,9 @@ def render_markdown(report: GraphValidationReport) -> str:
         "| :--- | ---: | :--- |",
         f"| **`ACCEPT`** | {v.total_accepted} | Valid under TBox, DAG, and RBox rules (ready to commit / committed) |",
         f"| **`DEFER`** | {v.total_deferred} | Waiting on missing referenced entity/relation keys (auto-replayed on arrival) |",
-        f"| **`QUARANTINE`** | {len(v.quarantined)} | Structurally valid, conflicting epistemic assertion requiring review |",
-        f"| **`SCHEMA_CHANGE_CANDIDATE`** | {len(v.schema_candidates)} | Systematic gap against current TBox ({len(report.proposals)} deduplicated proposal(s)) |",
-        f"| **`REJECT`** | {len(v.rejected)} | Genuinely invalid data, hard RBox/DAG violation, or unresolved at flush |",
+        f"| **`QUARANTINE`** | {v.total_quarantined} | Structurally valid, conflicting epistemic assertion requiring review |",
+        f"| **`SCHEMA_CHANGE_CANDIDATE`** | {v.total_schema_candidates} | Systematic gap against current TBox ({len(report.proposals)} deduplicated proposal(s)) |",
+        f"| **`REJECT`** | {v.total_rejected} | Genuinely invalid data, hard RBox/DAG violation, or unresolved at flush |",
         f"| *(Auto-Replayed)* | {v.total_replayed} | Deferred records automatically re-evaluated after dependencies arrived |",
         "",
     ]

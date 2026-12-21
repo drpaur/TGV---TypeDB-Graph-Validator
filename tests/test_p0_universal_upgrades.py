@@ -220,7 +220,7 @@ def test_strict_unknown_owl_forms_fail_closed_census_and_record(tmp_path: Path) 
     # 1. Fail fast at init if census reports unsupported OWL form under strict_unknown_owl_forms=True
     b1 = _clone_bundle(TRAP_BUNDLE_PATH)
     b1.owl_import_guards["strict_unknown_owl_forms"] = True
-    b1.owl_import_guards["owl_axiom_census"] = {"gci_axioms": 2, "cardinality_restrictions": 0}
+    b1.owl_import_guards["owl_axiom_census"]["gci_axioms"] = 2
     with pytest.raises(ValueError, match="gci_axioms"):
         DeltaGate(b1)
 
@@ -240,7 +240,7 @@ def test_strict_unknown_owl_forms_fail_closed_census_and_record(tmp_path: Path) 
     }
     b2.owl_import_guards["strict_unknown_owl_forms"] = True
     b2.owl_import_guards["allowed_owl_forms"] = ["gci_axioms"]
-    b2.owl_import_guards["owl_axiom_census"] = {"gci_axioms": 2}
+    b2.owl_import_guards["owl_axiom_census"]["gci_axioms"] = 2
     store = SQLiteTriageStore(tmp_path / "strict_forms.sqlite")
     gate = DeltaGate(b2, store=store)
     try:

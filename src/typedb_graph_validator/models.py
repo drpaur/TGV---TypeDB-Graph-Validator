@@ -200,6 +200,9 @@ class GateVerdict:
     accepted_count: int | None = None
     deferred_count: int | None = None
     replayed_count: int | None = None
+    rejected_count: int | None = None
+    quarantined_count: int | None = None
+    schema_candidates_count: int | None = None
     stats: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -214,6 +217,22 @@ class GateVerdict:
     def total_replayed(self) -> int:
         return self.replayed_count if self.replayed_count is not None else len(self.replayed_verdicts)
 
+    @property
+    def total_rejected(self) -> int:
+        return self.rejected_count if self.rejected_count is not None else len(self.rejected)
+
+    @property
+    def total_quarantined(self) -> int:
+        return self.quarantined_count if self.quarantined_count is not None else len(self.quarantined)
+
+    @property
+    def total_schema_candidates(self) -> int:
+        return (
+            self.schema_candidates_count
+            if self.schema_candidates_count is not None
+            else len(self.schema_candidates)
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "batch_id": self.batch_id,
@@ -221,9 +240,9 @@ class GateVerdict:
             "counts": {
                 "accepted": self.total_accepted,
                 "deferred": self.total_deferred,
-                "quarantined": len(self.quarantined),
-                "schema_change_candidates": len(self.schema_candidates),
-                "rejected": len(self.rejected),
+                "quarantined": self.total_quarantined,
+                "schema_change_candidates": self.total_schema_candidates,
+                "rejected": self.total_rejected,
                 "replayed": self.total_replayed,
             },
             "stats": dict(self.stats),

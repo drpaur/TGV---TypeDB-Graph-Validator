@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
+import tempfile
 from collections import Counter
 from pathlib import Path
 from typing import Iterable, Protocol
@@ -96,19 +98,27 @@ def _write_exports(
 class InMemoryTriageStore:
     """Fast in-memory ``TriageStore`` for tests and single-process ephemeral runs."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, retain_records: bool = True) -> None:
+        self.retain_records = bool(retain_records)
         self._known_keys: dict[str, str] = {}
-        self._key_payload_hashes: dict[str, str] = {}
+        self._key_payload_hashes: dict[str, bytes | str] = {}
         self._dag_edges: set[tuple[str, str, str]] = set()
         self._unique_values: dict[tuple[str, str, str], str] = {}
         self._plays_counts: dict[tuple[str, str], int] = {}
         self._deferred: dict[str, TriagedRecord] = {}
+        self._deferred_count: int = 0
+        self._dep_counts: dict[str, int] = {}
         self._deps_to_rec: dict[str, set[str]] = {}
         self._rec_to_deps: dict[str, set[str]] = {}
         self._quarantined: list[TriagedRecord] = []
+        self._quarantined_count: int = 0
         self._rejected: list[TriagedRecord] = []
+        self._rejected_count: int = 0
         self._schema_candidates: list[TriagedRecord] = []
+        self._schema_candidates_count: int = 0
         self._proposals: dict[str, SchemaGapProposal] = {}
+        self._owl_edges: dict[str, DeltaRecord] = {}
+        self._owl_player_to_rids: dict[str, set[str]] = {}
 
     def record_known_keys(self, entries: Iterable[tuple[str, str]]) -> None:
         for k, tname in entries:
@@ -118,11 +128,23 @@ class InMemoryTriageStore:
         return {k: self._known_keys[k] for k in keys if k in self._known_keys}
 
     def get_key_payload_hashes(self, keys: Iterable[str]) -> dict[str, str]:
-        return {k: self._key_payload_hashes[k] for k in keys if k in self._key_payload_hashes}
+        out: dict[str, str] = {}
+        for k in keys:
+            v = self._key_payload_hashes.get(k)
+            if v is not None:
+                out[k] = v.hex() if isinstance(v, bytes) else v
+        return out
 
     def record_key_payload_hashes(self, entries: Iterable[tuple[str, str]]) -> None:
         for k, h in entries:
-            self._key_payload_hashes[str(k)] = str(h)
+            hs = str(h)
+            if len(hs) == 32:
+                try:
+                    self._key_payload_hashes[str(k)] = bytes.fromhex(hs)
+                    continue
+                except ValueError:
+                    pass
+            self._key_payload_hashes[str(k)] = hs
 
     def record_known_keys_and_hashes(
         self,
@@ -131,6 +153,53 @@ class InMemoryTriageStore:
     ) -> None:
         self.record_known_keys(keys)
         self.record_key_payload_hashes(key_hashes)
+
+    def record_owl_guard_edges(self, records: Iterable[DeltaRecord]) -> None:
+        for rec in records:
+            self._owl_edges[rec.record_id] = rec
+            for pkeys in rec.roles.values():
+                for pk in pkeys:
+                    self._owl_player_to_rids.setdefault(str(pk), set()).add(rec.record_id)
+
+    def fetch_owl_guard_neighbors(self, player_keys: Iterable[str], *, hops: int = 1) -> list[DeltaRecord]:
+        frontier = {str(pk) for pk in player_keys if pk}
+        seen_pkeys = set(frontier)
+        found_rids: set[str] = set()
+        out: list[DeltaRecord] = []
+        max_hops = max(1, int(hops))
+        for hop_i in range(max_hops):
+            if not frontier:
+                break
+            next_frontier: set[str] = set()
+            for pk in frontier:
+                for rid in self._owl_player_to_rids.get(pk, ()):
+                    if rid in found_rids:
+                        continue
+                    found_rids.add(rid)
+                    rec = self._owl_edges.get(rid)
+                    if rec is None:
+                        continue
+                    out.append(rec)
+                    if hop_i + 1 < max_hops:
+                        for pkeys in rec.roles.values():
+                            for npk in pkeys:
+                                s_npk = str(npk)
+                                if s_npk not in seen_pkeys:
+                                    seen_pkeys.add(s_npk)
+                                    next_frontier.add(s_npk)
+            frontier = next_frontier
+        return out
+
+    def merge_state_from(self, src: "InMemoryTriageStore") -> None:
+        """Copy state dictionaries (keys, hashes, DAG, unique, plays, OWL guard edges) into self."""
+        self._known_keys.update(src._known_keys)
+        self._key_payload_hashes.update(src._key_payload_hashes)
+        self._dag_edges.update(src._dag_edges)
+        self._unique_values.update(src._unique_values)
+        for k, cnt in src._plays_counts.items():
+            self._plays_counts[k] = max(self._plays_counts.get(k, 0), cnt)
+        if src._owl_edges:
+            self.record_owl_guard_edges(src._owl_edges.values())
 
     def record_dag_edges(self, edges: Iterable[tuple[str, str, str]]) -> None:
         for e in edges:
@@ -166,6 +235,12 @@ class InMemoryTriageStore:
             self._plays_counts[k] = self._plays_counts.get(k, 0) + int(delta)
 
     def park_deferred(self, triaged: TriagedRecord) -> None:
+        if not self.retain_records:
+            self._deferred_count += 1
+            for d in triaged.missing_deps:
+                if d not in self._known_keys:
+                    self._dep_counts[d] = self._dep_counts.get(d, 0) + 1
+            return
         rid = triaged.record.record_id
         old_deps = self._rec_to_deps.pop(rid, set())
         for d in old_deps:
@@ -202,17 +277,28 @@ class InMemoryTriageStore:
         return out
 
     def top_blocking_dependencies(self, limit: int = 20) -> list[tuple[str, int]]:
+        if not self.retain_records:
+            return sorted(self._dep_counts.items(), key=lambda x: (-x[1], x[0]))[: max(0, int(limit))]
         counter = Counter({dep: len(rids) for dep, rids in self._deps_to_rec.items() if rids})
         return sorted(counter.items(), key=lambda x: (-x[1], x[0]))[: max(0, int(limit))]
 
     def record_quarantined(self, triaged: TriagedRecord) -> None:
+        if not self.retain_records:
+            self._quarantined_count += 1
+            return
         self._quarantined.append(triaged)
 
     def record_rejected(self, triaged: TriagedRecord) -> None:
+        if not self.retain_records:
+            self._rejected_count += 1
+            return
         self._rejected.append(triaged)
 
     def record_schema_gap(self, triaged: TriagedRecord, proposal: SchemaGapProposal) -> None:
-        self._schema_candidates.append(triaged)
+        if self.retain_records:
+            self._schema_candidates.append(triaged)
+        else:
+            self._schema_candidates_count += 1
         existing = self._proposals.get(proposal.signature)
         if existing is None:
             self._proposals[proposal.signature] = SchemaGapProposal(
@@ -266,11 +352,11 @@ class InMemoryTriageStore:
             "dag_edges": len(self._dag_edges),
             "unique_values": len(self._unique_values),
             "plays_counts": len(self._plays_counts),
-            "deferred": len(self._deferred),
-            "quarantined": len(self._quarantined),
-            "schema_candidates": len(self._schema_candidates),
+            "deferred": len(self._deferred) if self.retain_records else self._deferred_count,
+            "quarantined": len(self._quarantined) if self.retain_records else self._quarantined_count,
+            "schema_candidates": len(self._schema_candidates) if self.retain_records else self._schema_candidates_count,
             "schema_gap_proposals": len(self._proposals),
-            "rejected": len(self._rejected),
+            "rejected": len(self._rejected) if self.retain_records else self._rejected_count,
         }
 
     def export_jsonl(self, out_dir: str | Path, *, min_gap_occurrences: int = 1) -> dict[str, Path]:
@@ -308,6 +394,13 @@ def _hydrate_overlay_from_conn(conn: sqlite3.Connection, overlay: InMemoryTriage
         overlay.increment_plays_counts(
             conn.execute("SELECT player_key, rel_role, count FROM plays_counts").fetchall()
         )
+    if "owl_guard_edges" in tables:
+        owl_recs = [
+            DeltaRecord.from_dict(json.loads(rjson))
+            for (rjson,) in conn.execute("SELECT record_json FROM owl_guard_edges").fetchall()
+        ]
+        if owl_recs:
+            overlay.record_owl_guard_edges(owl_recs)
     if "deferred_records" in tables and "deferred_deps" in tables:
         deps_by_rec: dict[str, list[str]] = {}
         for dep_k, rid in conn.execute("SELECT dep_key, record_id FROM deferred_deps").fetchall():
@@ -337,13 +430,14 @@ class SQLiteTriageStore:
     no directories or bytes are ever written to disk.
     """
 
-    def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
+    def __init__(self, path: str | Path, *, read_only: bool = False, retain_records: bool = True) -> None:
         self.path = Path(path)
         self.read_only = bool(read_only)
+        self.retain_records = bool(retain_records)
         self._overlay: InMemoryTriageStore | None = None
         self._conn: sqlite3.Connection | None = None
         if self.read_only:
-            self._overlay = InMemoryTriageStore()
+            self._overlay = InMemoryTriageStore(retain_records=self.retain_records)
             if self.path.exists():
                 self._hydrate_overlay_readonly()
             return
@@ -357,8 +451,20 @@ class SQLiteTriageStore:
         assert self._overlay is not None
         wal_path = Path(f"{self.path}-wal")
         has_wal = wal_path.exists() and wal_path.stat().st_size > 0
-        query = "mode=ro" if has_wal else "mode=ro&immutable=1"
-        uri = f"{self.path.resolve().as_uri()}?{query}"
+        if has_wal:
+            # Always hydrate non-empty WAL via a private temp copy so SQLite NEVER creates or mutates -shm in source dir!
+            with tempfile.TemporaryDirectory(prefix="tgv_ro_wal_") as td:
+                tmp_db = Path(td) / "db.sqlite"
+                shutil.copy2(self.path, tmp_db)
+                shutil.copy2(wal_path, Path(f"{tmp_db}-wal"))
+                uri = f"{tmp_db.resolve().as_uri()}?mode=ro"
+                conn = sqlite3.connect(uri, uri=True)
+                try:
+                    _hydrate_overlay_from_conn(conn, self._overlay)
+                finally:
+                    conn.close()
+            return
+        uri = f"{self.path.resolve().as_uri()}?mode=ro&immutable=1"
         conn = sqlite3.connect(uri, uri=True)
         try:
             _hydrate_overlay_from_conn(conn, self._overlay)
@@ -445,6 +551,17 @@ class SQLiteTriageStore:
                 proposed_tql TEXT NOT NULL,
                 is_relaxing_or_additive INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS owl_guard_edges (
+                record_id TEXT PRIMARY KEY,
+                rel_type TEXT NOT NULL,
+                record_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS owl_guard_edge_players (
+                player_key TEXT NOT NULL,
+                record_id TEXT NOT NULL,
+                PRIMARY KEY (player_key, record_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_owl_guard_players_key ON owl_guard_edge_players(player_key);
             """
         )
         self._conn.commit()
@@ -535,6 +652,93 @@ class SQLiteTriageStore:
                 h_rows,
             )
         self._conn.commit()
+
+    def record_owl_guard_edges(self, records: Iterable[DeltaRecord]) -> None:
+        if self._overlay is not None:
+            self._overlay.record_owl_guard_edges(records)
+            return
+        edge_rows: list[tuple[str, str, str]] = []
+        player_rows: list[tuple[str, str]] = []
+        for rec in records:
+            edge_rows.append((rec.record_id, rec.type_name, json.dumps(rec.to_dict(), separators=(",", ":"))))
+            for pkeys in rec.roles.values():
+                for pk in pkeys:
+                    player_rows.append((str(pk), rec.record_id))
+        if not edge_rows:
+            return
+        assert self._conn is not None
+        self._conn.executemany(
+            "INSERT OR REPLACE INTO owl_guard_edges (record_id, rel_type, record_json) VALUES (?, ?, ?)",
+            edge_rows,
+        )
+        if player_rows:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO owl_guard_edge_players (player_key, record_id) VALUES (?, ?)",
+                player_rows,
+            )
+        self._conn.commit()
+
+    def fetch_owl_guard_neighbors(self, player_keys: Iterable[str], *, hops: int = 1) -> list[DeltaRecord]:
+        if self._overlay is not None:
+            return self._overlay.fetch_owl_guard_neighbors(player_keys, hops=hops)
+        assert self._conn is not None
+        frontier = {str(pk) for pk in player_keys if pk}
+        seen_pkeys = set(frontier)
+        found_rids: set[str] = set()
+        out: list[DeltaRecord] = []
+        max_hops = max(1, int(hops))
+        for hop_i in range(max_hops):
+            if not frontier:
+                break
+            f_list = list(frontier)
+            new_rids: list[str] = []
+            for i in range(0, len(f_list), _SQLITE_IN_CHUNK):
+                chunk = f_list[i : i + _SQLITE_IN_CHUNK]
+                ph = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"SELECT DISTINCT record_id FROM owl_guard_edge_players WHERE player_key IN ({ph})",
+                    chunk,
+                )
+                for (rid,) in cur.fetchall():
+                    s_rid = str(rid)
+                    if s_rid not in found_rids:
+                        found_rids.add(s_rid)
+                        new_rids.append(s_rid)
+            next_frontier: set[str] = set()
+            for i in range(0, len(new_rids), _SQLITE_IN_CHUNK):
+                chunk = new_rids[i : i + _SQLITE_IN_CHUNK]
+                ph = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"SELECT record_json FROM owl_guard_edges WHERE record_id IN ({ph})",
+                    chunk,
+                )
+                for (rjson,) in cur.fetchall():
+                    rec = DeltaRecord.from_dict(json.loads(rjson))
+                    out.append(rec)
+                    if hop_i + 1 < max_hops:
+                        for pkeys in rec.roles.values():
+                            for npk in pkeys:
+                                s_npk = str(npk)
+                                if s_npk not in seen_pkeys:
+                                    seen_pkeys.add(s_npk)
+                                    next_frontier.add(s_npk)
+            frontier = next_frontier
+        return out
+
+    def merge_state_from(self, src: InMemoryTriageStore) -> None:
+        """Seed this SQLite store (or its read-only overlay) from an in-memory overlay."""
+        if self._overlay is not None:
+            self._overlay.merge_state_from(src)
+            return
+        self.record_known_keys_and_hashes(src._known_keys.items(), src._key_payload_hashes.items())
+        if src._dag_edges:
+            self.record_dag_edges(src._dag_edges)
+        if src._unique_values:
+            self.record_unique_values((ot, an, av, ok) for (ot, an, av), ok in src._unique_values.items())
+        if src._plays_counts:
+            self.increment_plays_counts((pk, rr, cnt) for (pk, rr), cnt in src._plays_counts.items())
+        if src._owl_edges:
+            self.record_owl_guard_edges(src._owl_edges.values())
 
     def record_dag_edges(self, edges: Iterable[tuple[str, str, str]]) -> None:
         if self._overlay is not None:

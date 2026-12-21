@@ -203,48 +203,81 @@ def main(argv: Sequence[str] | None = None) -> int:
                 stats_out=commit_stats,
             )
 
-        store = SQLiteTriageStore(args.triage_db, read_only=bool(args.read_only)) if args.triage_db else None
+        retain_records = not (bool(args.read_only) and args.export_dir is None)
+        if args.triage_db:
+            store: Any = SQLiteTriageStore(args.triage_db, read_only=bool(args.read_only), retain_records=retain_records)
+        elif bool(args.read_only) and args.export_dir is None:
+            from typedb_graph_validator.store import InMemoryTriageStore
+
+            store = InMemoryTriageStore(retain_records=False)
+        else:
+            store = None
         log(f"[TGV] Validating '{args.ingest_jsonl}' in micro-batches of {args.batch_size} (workers={args.workers}, read_only={bool(args.read_only)})...")
         if args.workers > 1 and not args.commit_live:
             import time as _time
-            from typedb_graph_validator.engine import iter_jsonl_batches
             from typedb_graph_validator.models import GateVerdict
-            from typedb_graph_validator.parallel import PartitionedDeltaGate
-            from typedb_graph_validator.reporting import GraphValidationReport, build_resolution_playbook
+            from typedb_graph_validator.parallel import PartitionedDeltaGate, iter_raw_jsonl_batches
+            from typedb_graph_validator.reporting import GraphValidationReport, StreamingIssueStats, build_resolution_playbook
 
             t_dir = Path(args.triage_db).with_suffix(".shards") if args.triage_db else None
+            seed_db = Path(args.triage_db) if args.triage_db and Path(args.triage_db).exists() else None
             pgate = PartitionedDeltaGate(
                 bundle,
                 workers=args.workers,
                 triage_dir=t_dir,
                 read_only=bool(args.read_only),
                 track_exports=(args.export_dir is not None),
+                seed_db_path=seed_db,
             )
             try:
                 t_start = _time.perf_counter()
+                issue_stats = StreamingIssueStats()
                 agg = GateVerdict(
                     batch_id="all",
                     schema_hash=bundle.schema_hash,
                     accepted_count=0,
                     deferred_count=0,
                     replayed_count=0,
+                    quarantined_count=0,
+                    rejected_count=0,
+                    schema_candidates_count=0,
                 )
                 batches_processed = 0
                 total_in = 0
-                for b in iter_jsonl_batches(args.ingest_jsonl, batch_size=args.batch_size):
+                all_mus_errors: list[str] = []
+                for raw_batch in iter_raw_jsonl_batches(args.ingest_jsonl, batch_size=args.batch_size):
                     batches_processed += 1
-                    total_in += len(b.records)
-                    v = pgate.validate_batch(b, return_accepted=False)
+                    total_in += len(raw_batch)
+                    v = pgate.validate_raw_lines(raw_batch, f"batch_{batches_processed}", return_accepted=False)
+                    if v.stats.get("mus_errors"):
+                        all_mus_errors.extend(v.stats["mus_errors"])
                     agg.accepted_count = (agg.accepted_count or 0) + v.total_accepted
                     agg.deferred_count = (agg.deferred_count or 0) + v.total_deferred
                     agg.replayed_count = (agg.replayed_count or 0) + v.total_replayed
-                    agg.quarantined.extend(v.quarantined)
-                    agg.schema_candidates.extend(v.schema_candidates)
-                    agg.rejected.extend(v.rejected)
+                    agg.quarantined_count = (agg.quarantined_count or 0) + v.total_quarantined
+                    agg.schema_candidates_count = (agg.schema_candidates_count or 0) + v.total_schema_candidates
+                    agg.rejected_count = (agg.rejected_count or 0) + v.total_rejected
+                    if v.stats.get("rejected_summaries"):
+                        for rc, rid, det, mus in v.stats["rejected_summaries"]:
+                            issue_stats.add_rejected_summary(rc, rid, det, mus)
+                    else:
+                        for tr in v.rejected:
+                            issue_stats.add_rejected(tr)
+                    if v.stats.get("quarantined_summaries"):
+                        for roc, rid, det, conf, mus in v.stats["quarantined_summaries"]:
+                            issue_stats.add_quarantined_summary(roc, rid, det, conf, mus)
+                    else:
+                        for tr in v.quarantined:
+                            issue_stats.add_quarantined(tr)
                 if args.flush_deferred:
-                    agg.rejected.extend(pgate.flush_deferred())
+                    flushed = pgate.flush_deferred()
+                    agg.rejected_count = (agg.rejected_count or 0) + len(flushed)
+                    for tr in flushed:
+                        issue_stats.add_rejected(tr)
                     agg.deferred.clear()
                     agg.deferred_count = 0
+                else:
+                    agg.deferred_count = pgate.remaining_deferred_count()
                 elapsed_ms = (_time.perf_counter() - t_start) * 1000.0
                 props = pgate.list_schema_gap_proposals(min_occurrences=args.min_gap_occurrences)
                 top_deps = pgate.top_blocking_dependencies(limit=20)
@@ -266,7 +299,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "elapsed_ms": round(elapsed_ms, 2),
                     "edges_per_sec": round((total_in / max(elapsed_ms / 1000.0, 1e-6)), 1),
                 }
-                playbook = build_resolution_playbook(agg, props, top_deps, schema_hint=args.schema_hint, export_dir=exp_hint)
+                if all_mus_errors:
+                    agg.stats["mus_errors"] = all_mus_errors
+                playbook = build_resolution_playbook(
+                    agg,
+                    props,
+                    top_deps,
+                    schema_hint=args.schema_hint,
+                    export_dir=exp_hint,
+                    issue_stats=issue_stats,
+                )
                 report = GraphValidationReport(
                     schema_hash=bundle.schema_hash,
                     source=str(args.ingest_jsonl),

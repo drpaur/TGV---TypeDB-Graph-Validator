@@ -483,3 +483,522 @@ def test_p1_parallel_export_and_multi_batch_accumulation(tmp_path: Path) -> None
     data = json.loads(rep_json.read_text(encoding="utf-8"))
     # Proposal from batch 2 MUST still be preserved (not cleared by later batch!)
     assert data["counts"]["schema_gap_proposals"] == 1
+
+
+# -------------------- Packages 1–3: Orphan WAL, w=1->w=4 seed, StreamingIssueStats, OWL Neighbor Index --------------------
+
+
+def test_orphan_wal_without_shm_creates_no_files_and_reads_all_rows(tmp_path: Path) -> None:
+    import shutil
+    import sqlite3
+
+    bundle = _clone(BIO_BUNDLE_PATH)
+    orig_db = tmp_path / "orig.sqlite"
+    orig_wal = Path(f"{orig_db}-wal")
+
+    writer = SQLiteTriageStore(orig_db)
+    try:
+        assert writer._conn is not None
+        g = DeltaGate(bundle, store=writer)
+        g.validate_batch(
+            DeltaBatch(
+                "b0",
+                [DeltaRecord.from_dict({"id": "p1", "kind": "entity", "type": "pathway", "attrs": {"entity_id": "P1", "label": "P1"}})],
+            )
+        )
+        writer._conn.commit()
+        writer._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        writer._conn.execute("PRAGMA wal_autocheckpoint=0;")
+        g.validate_batch(
+            DeltaBatch(
+                "b1",
+                [DeltaRecord.from_dict({"id": "p2", "kind": "entity", "type": "pathway", "attrs": {"entity_id": "ORPHAN_WAL_NODE", "label": "P2"}})],
+            )
+        )
+        assert orig_wal.exists() and orig_wal.stat().st_size > 0
+        # Copy ONLY .sqlite + .sqlite-wal (NO -shm!) into a clean subdir
+        orphan_dir = tmp_path / "orphan_dir"
+        orphan_dir.mkdir()
+        orphan_db = orphan_dir / "state.sqlite"
+        orphan_wal = Path(f"{orphan_db}-wal")
+        orphan_shm = Path(f"{orphan_db}-shm")
+        shutil.copy2(orig_db, orphan_db)
+        shutil.copy2(orig_wal, orphan_wal)
+    finally:
+        writer.close()
+
+    assert not orphan_shm.exists()
+    sha_db = _sha256(orphan_db)
+    sha_wal = _sha256(orphan_wal)
+
+    ro = SQLiteTriageStore(orphan_db, read_only=True)
+    try:
+        found = ro.has_known_keys(["P1", "ORPHAN_WAL_NODE"])
+        assert found == {"P1": "pathway", "ORPHAN_WAL_NODE": "pathway"}
+    finally:
+        ro.close()
+
+    # Zero side-effect guarantee: NO -shm created, bit-identical .sqlite and .sqlite-wal!
+    assert not orphan_shm.exists()
+    assert _sha256(orphan_db) == sha_db
+    assert _sha256(orphan_wal) == sha_wal
+
+
+def test_single_file_triage_db_hydrates_parallel_workers(tmp_path: Path) -> None:
+    db_path = tmp_path / "single.sqlite"
+    ent_stream = tmp_path / "ents.jsonl"
+    ent_stream.write_text(
+        "\n".join(
+            [
+                json.dumps({"id": "p1", "kind": "entity", "type": "pathway", "attrs": {"entity_id": "PW1", "label": "P1"}}),
+                json.dumps({"id": "p2", "kind": "entity", "type": "pathway", "attrs": {"entity_id": "PW2", "label": "P2"}}),
+                json.dumps({"id": "p3", "kind": "entity", "type": "pathway", "attrs": {"entity_id": "PW3", "label": "P3"}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # 1. Seed entities with w=1 into single-file SQLite DB
+    assert tgv_main(["--policy-bundle", str(BIO_BUNDLE_PATH), "--ingest-jsonl", str(ent_stream), "--triage-db", str(db_path), "--workers", "1", "--quiet"]) == 0
+    sha_single = _sha256(db_path)
+
+    # 2. Validate relations referencing those entities with w=4 --read-only
+    rel_stream = tmp_path / "rels.jsonl"
+    rel_stream.write_text(
+        "\n".join(
+            [
+                json.dumps({"id": "e1", "kind": "relation", "type": "pathway_part_of", "attrs": {"edge_id": "E1"}, "roles": {"part": "PW1", "whole": "PW2"}}),
+                json.dumps({"id": "e2", "kind": "relation", "type": "pathway_part_of", "attrs": {"edge_id": "E2"}, "roles": {"part": "PW2", "whole": "PW3"}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rep_ro = tmp_path / "rep_ro.json"
+    rc = tgv_main(
+        [
+            "--policy-bundle",
+            str(BIO_BUNDLE_PATH),
+            "--ingest-jsonl",
+            str(rel_stream),
+            "--triage-db",
+            str(db_path),
+            "--workers",
+            "4",
+            "--read-only",
+            "--format",
+            "json",
+            "--json-output",
+            str(rep_ro),
+            "--quiet",
+        ]
+    )
+    assert rc == 0
+    cnts = json.loads(rep_ro.read_text(encoding="utf-8"))["counts"]
+    assert cnts["accepted"] == 2
+    assert cnts["deferred"] == 0
+    assert _sha256(db_path) == sha_single
+
+
+def test_streaming_issue_stats_and_owl_guard_persistence_across_restart(tmp_path: Path) -> None:
+    # 1. StreamingIssueStats produces exact playbook counts & samples for thousands of REJECTs (both w=1 and w=2!)
+    bad_stream = tmp_path / "bad_2k.jsonl"
+    with bad_stream.open("w", encoding="utf-8") as fh:
+        for i in range(2500):
+            fh.write(json.dumps({"id": f"bad_{i}", "kind": "entity", "type": "pathway", "attrs": {"entity_id": f"PW{i}"}}) + "\n")
+    r_w1 = tmp_path / "rw1.json"
+    r_w2 = tmp_path / "rw2.json"
+    assert tgv_main(["--policy-bundle", str(BIO_BUNDLE_PATH), "--ingest-jsonl", str(bad_stream), "--workers", "1", "--batch-size", "500", "--format", "json", "--json-output", str(r_w1), "--quiet"]) == 1
+    assert tgv_main(["--policy-bundle", str(BIO_BUNDLE_PATH), "--ingest-jsonl", str(bad_stream), "--workers", "2", "--batch-size", "500", "--format", "json", "--json-output", str(r_w2), "--quiet"]) == 1
+    d1 = json.loads(r_w1.read_text(encoding="utf-8"))
+    d2 = json.loads(r_w2.read_text(encoding="utf-8"))
+    assert d1["counts"]["rejected"] == 2500
+    assert d2["counts"]["rejected"] == 2500
+    pb1 = {it["code"]: it for it in d1["resolution_playbook"]}
+    pb2 = {it["code"]: it for it in d2["resolution_playbook"]}
+    assert pb1["missing_mandatory_attribute"]["affected_count"] == 2500
+    assert pb2["missing_mandatory_attribute"]["affected_count"] == 2500
+    assert len(pb1["missing_mandatory_attribute"]["sample_record_ids"]) == 5
+    assert len(pb2["missing_mandatory_attribute"]["sample_record_ids"]) == 5
+
+    # 2. OWL guard edges persist in SQLite across restart (Trap 1 caught across sessions!)
+    owl_db = tmp_path / "owl_hist.sqlite"
+    bundle = _clone(TRAP_BUNDLE_PATH)
+    s1 = SQLiteTriageStore(owl_db)
+    g1 = DeltaGate(bundle, store=s1)
+    v_seed = g1.validate_batch(
+        DeltaBatch(
+            "s1",
+            [
+                DeltaRecord.from_dict({"id": "c_face", "kind": "entity", "type": "ontology_concept", "attrs": {"concept_id": "Face", "label": "Face", "ontological_kind": "class_concept"}}),
+                DeltaRecord.from_dict({"id": "c_skin", "kind": "entity", "type": "ontology_concept", "attrs": {"concept_id": "Skin", "label": "Skin", "ontological_kind": "class_concept"}}),
+                DeltaRecord.from_dict({"id": "hp1", "kind": "relation", "type": "has_part", "attrs": {"edge_id": "HP1", "epistemic_level": "tbox_class", "quantifier": "some"}, "roles": {"whole": "Face", "part": "Skin"}}),
+            ],
+        )
+    )
+    assert len(v_seed.accepted) == 3
+    s1.close()
+
+    # Restart against same SQLite DB -> inverted part_of(Skin, Face) MUST still be caught via indexed owl_guard_edges!
+    s2 = SQLiteTriageStore(owl_db)
+    g2 = DeltaGate(bundle, store=s2)
+    try:
+        v = g2.validate_batch(
+            DeltaBatch(
+                "s2",
+                [
+                    DeltaRecord.from_dict({"id": "po_inv", "kind": "relation", "type": "part_of", "attrs": {"edge_id": "PO_INV", "epistemic_level": "tbox_class", "quantifier": "some", "provenance_op": "asserted"}, "roles": {"part": "Skin", "whole": "Face"}}),
+                ],
+            )
+        )
+        assert [t.record.record_id for t in v.quarantined] == ["po_inv"]
+        assert v.quarantined[0].reason_code == "suspected_existential_inversion"
+    finally:
+        s2.close()
+
+
+# -------------------- Independent Audit Points 1, 2, 3, 4, 6, 8, 9, 11 --------------------
+
+
+def test_audit_point1_readonly_open_wal_leaves_shm_byte_identical(tmp_path: Path) -> None:
+    bundle = _clone(BIO_BUNDLE_PATH)
+    db_path = tmp_path / "open_shm.sqlite"
+    wal_path = Path(f"{db_path}-wal")
+    shm_path = Path(f"{db_path}-shm")
+
+    writer = SQLiteTriageStore(db_path)
+    try:
+        assert writer._conn is not None
+        g = DeltaGate(bundle, store=writer)
+        g.validate_batch(
+            DeltaBatch("s0", [DeltaRecord.from_dict({"id": "p1", "kind": "entity", "type": "pathway", "attrs": {"entity_id": "P1", "label": "P1"}})])
+        )
+        writer._conn.commit()
+        writer._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        writer._conn.execute("PRAGMA wal_autocheckpoint=0;")
+        g.validate_batch(
+            DeltaBatch("s1", [DeltaRecord.from_dict({"id": "p2", "kind": "entity", "type": "pathway", "attrs": {"entity_id": "WAL_SHM_NODE", "label": "P2"}})])
+        )
+        assert wal_path.exists() and wal_path.stat().st_size > 0
+        assert shm_path.exists()
+        sha_db_before = _sha256(db_path)
+        sha_wal_before = _sha256(wal_path)
+        shm_stat_before = (shm_path.stat().st_size, shm_path.stat().st_mtime_ns)
+
+        probe = tmp_path / "p.jsonl"
+        probe.write_text(json.dumps({"id": "p3", "kind": "entity", "type": "pathway", "attrs": {"entity_id": "P3", "label": "P3"}}) + "\n", encoding="utf-8")
+        for w in (1, 4):
+            assert tgv_main(["--policy-bundle", str(BIO_BUNDLE_PATH), "--ingest-jsonl", str(probe), "--triage-db", str(db_path), "--workers", str(w), "--read-only", "--quiet"]) == 0
+            assert _sha256(db_path) == sha_db_before, f"{db_path.name} mutated with workers={w}!"
+            assert _sha256(wal_path) == sha_wal_before, f"{wal_path.name} mutated with workers={w}!"
+            assert (shm_path.stat().st_size, shm_path.stat().st_mtime_ns) == shm_stat_before, f"{shm_path.name} touched with workers={w}!"
+    finally:
+        writer.close()
+
+    # Also test a closed DB directory containing .sqlite + non-empty -wal + pre-existing -shm (exact SHA-256 on ALL 3 files!)
+    snap_dir = tmp_path / "all3"
+    snap_dir.mkdir()
+    w2 = SQLiteTriageStore(snap_dir / "state.sqlite")
+    assert w2._conn is not None
+    DeltaGate(bundle, store=w2).validate_batch(
+        DeltaBatch("s0", [DeltaRecord.from_dict({"id": "p1", "kind": "entity", "type": "pathway", "attrs": {"entity_id": "P1", "label": "P1"}})])
+    )
+    w2._conn.commit()
+    w2._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    w2._conn.execute("PRAGMA wal_autocheckpoint=0;")
+    DeltaGate(bundle, store=w2).validate_batch(
+        DeltaBatch("s1", [DeltaRecord.from_dict({"id": "p2", "kind": "entity", "type": "pathway", "attrs": {"entity_id": "SHM_3FILE_NODE", "label": "P2"}})])
+    )
+    # Copy .sqlite + .sqlite-wal before closing writer, then place a pre-existing -shm marker file
+    import shutil
+
+    ro_dir = tmp_path / "ro3"
+    ro_dir.mkdir()
+    ro_db = ro_dir / "state.sqlite"
+    ro_wal = Path(f"{ro_db}-wal")
+    ro_shm = Path(f"{ro_db}-shm")
+    shutil.copy2(snap_dir / "state.sqlite", ro_db)
+    shutil.copy2(snap_dir / "state.sqlite-wal", ro_wal)
+    ro_shm.write_bytes(b"\x00" * 32768)
+    w2.close()
+    shas3 = {p.name: _sha256(p) for p in (ro_db, ro_wal, ro_shm)}
+    for w in (1, 4, 8):
+        assert tgv_main(["--policy-bundle", str(BIO_BUNDLE_PATH), "--ingest-jsonl", str(probe), "--triage-db", str(ro_db), "--workers", str(w), "--read-only", "--quiet"]) == 0
+        for p in (ro_db, ro_wal, ro_shm):
+            assert _sha256(p) == shas3[p.name], f"{p.name} mutated with workers={w}!"
+    ro_check = SQLiteTriageStore(ro_db, read_only=True)
+    assert "SHM_3FILE_NODE" in ro_check.has_known_keys(["SHM_3FILE_NODE"])
+    ro_check.close()
+
+
+@pytest.mark.parametrize("workers", [1, 4, 8])
+@pytest.mark.parametrize("empty_input", [True, False])
+def test_audit_point2_parallel_fail_fast_all_workers(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    workers: int,
+    empty_input: bool,
+) -> None:
+    bad_bundle = _clone(TRAP_BUNDLE_PATH)
+    bad_bundle.types.pop("polarity", None)
+    bad_bundle.owl_import_guards.pop("polarity_attr", None)
+    bp = tmp_path / "bad_bundle.json"
+    bp.write_text(json.dumps(bad_bundle.to_dict()), encoding="utf-8")
+    stream = tmp_path / ("empty.jsonl" if empty_input else "one.jsonl")
+    stream.write_text(
+        ""
+        if empty_input
+        else '{"id":"c1","kind":"entity","type":"ontology_concept","attrs":{"concept_id":"A"}}\n',
+        encoding="utf-8",
+    )
+
+    rc = tgv_main(["--policy-bundle", str(bp), "--ingest-jsonl", str(stream), "--workers", str(workers), "--quiet"])
+    assert rc == 2
+    err = capsys.readouterr().err.strip()
+    assert "trap 5" in err and "polarity" in err
+
+
+def test_audit_point2_fail_fast_identical_message_across_workers(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bad_bundle = _clone(TRAP_BUNDLE_PATH)
+    bad_bundle.types.pop("polarity", None)
+    bad_bundle.owl_import_guards.pop("polarity_attr", None)
+    bp = tmp_path / "bad_bundle.json"
+    bp.write_text(json.dumps(bad_bundle.to_dict()), encoding="utf-8")
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+
+    msgs = []
+    for w in (1, 4, 8):
+        rc = tgv_main(["--policy-bundle", str(bp), "--ingest-jsonl", str(empty), "--workers", str(w), "--quiet"])
+        assert rc == 2
+        msgs.append(capsys.readouterr().err.strip())
+    assert msgs[0] == msgs[1] == msgs[2]
+
+
+@pytest.mark.parametrize("workers", [1, 4, 8])
+def test_audit_point3_parallel_replay_and_deferred_counts(tmp_path: Path, workers: int) -> None:
+    r1 = tmp_path / "r1.jsonl"
+    r1.write_text(
+        "\n".join(
+            [
+                json.dumps({"id": "p1", "kind": "entity", "type": "pathway", "attrs": {"entity_id": "PW1", "label": "P1"}}),
+                json.dumps({"id": "e12", "kind": "relation", "type": "pathway_part_of", "attrs": {"edge_id": "E12"}, "roles": {"part": "PW1", "whole": "PW2"}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    r2 = tmp_path / "r2.jsonl"
+    r2.write_text(json.dumps({"id": "p2", "kind": "entity", "type": "pathway", "attrs": {"entity_id": "PW2", "label": "P2"}}) + "\n", encoding="utf-8")
+
+    db = tmp_path / f"rep_w{workers}.sqlite"
+    o1 = tmp_path / f"o1_w{workers}.json"
+    o2 = tmp_path / f"o2_w{workers}.json"
+    assert tgv_main(["--policy-bundle", str(BIO_BUNDLE_PATH), "--ingest-jsonl", str(r1), "--triage-db", str(db), "--workers", str(workers), "--format", "json", "--json-output", str(o1), "--quiet"]) == 0
+    assert tgv_main(["--policy-bundle", str(BIO_BUNDLE_PATH), "--ingest-jsonl", str(r2), "--triage-db", str(db), "--workers", str(workers), "--format", "json", "--json-output", str(o2), "--quiet"]) == 0
+    c1 = json.loads(o1.read_text(encoding="utf-8"))["counts"]
+    c2 = json.loads(o2.read_text(encoding="utf-8"))["counts"]
+    assert c1["accepted"] == 1
+    assert c1["deferred"] == 1
+    assert c1["replayed"] == 0
+    assert c2["accepted"] == 2
+    assert c2["deferred"] == 0
+    assert c2["replayed"] == 1
+
+
+def test_audit_point4_incomplete_census_fails_fast() -> None:
+    b_empty = _clone(TRAP_BUNDLE_PATH)
+    b_empty.owl_import_guards["strict_unknown_owl_forms"] = True
+    b_empty.owl_import_guards["owl_axiom_census"] = {}
+    with pytest.raises(ValueError, match="incomplete census"):
+        DeltaGate(b_empty)
+
+    b_no_unrec = _clone(TRAP_BUNDLE_PATH)
+    b_no_unrec.owl_import_guards["strict_unknown_owl_forms"] = True
+    b_no_unrec.owl_import_guards["owl_axiom_census"].pop("unrecognized_owl_elements", None)
+    with pytest.raises(ValueError, match="unrecognized_owl_elements"):
+        DeltaGate(b_no_unrec)
+
+
+def test_audit_point6_forbidden_values_invalid_config_fails_fast() -> None:
+    for bad_rule in (
+        {"id": "bo", "owner": "unknown_type", "attr": "provenance_op", "values": ["x"]},
+        {"id": "ba", "owner": "has_part", "attr": "unknown_attr", "values": ["x"]},
+        {"id": "ev", "owner": "has_part", "attr": "provenance_op", "values": []},
+    ):
+        b_fv = _clone(TRAP_BUNDLE_PATH)
+        b_fv.rbox_rules["forbidden_values"] = [bad_rule]
+        with pytest.raises(ValueError, match="forbidden_values"):
+            DeltaGate(b_fv)
+
+
+@pytest.mark.parametrize("workers", [1, 4, 8])
+def test_audit_point8_deterministic_cycle_rejection(tmp_path: Path, workers: int) -> None:
+    b_bio = _clone(BIO_BUNDLE_PATH)
+    raw_recs = [
+        {"id": "pw_a", "kind": "entity", "type": "pathway", "attrs": {"entity_id": "PA", "label": "A"}},
+        {"id": "pw_b", "kind": "entity", "type": "pathway", "attrs": {"entity_id": "PB", "label": "B"}},
+        {"id": "e_first", "kind": "relation", "type": "pathway_part_of", "attrs": {"edge_id": "EF"}, "roles": {"part": "PA", "whole": "PB"}},
+        {"id": "e_second", "kind": "relation", "type": "pathway_part_of", "attrs": {"edge_id": "ES"}, "roles": {"part": "PB", "whole": "PA"}},
+    ]
+    recs = [DeltaRecord.from_dict(r) for r in raw_recs]
+    if workers == 1:
+        v = DeltaGate(b_bio).validate_batch(DeltaBatch("det", recs))
+    else:
+        pg = PartitionedDeltaGate(b_bio, workers=workers)
+        try:
+            v = pg.validate_batch(DeltaBatch("det", recs))
+        finally:
+            pg.close()
+    assert [t.record.record_id for t in v.rejected] == ["e_second"]
+    assert v.rejected[0].reason_code == "dag_cycle_violation"
+    assert v.rejected[0].rule_id is not None
+
+    stream = tmp_path / f"cyc_w{workers}.jsonl"
+    stream.write_text("\n".join(json.dumps(r) for r in raw_recs) + "\n", encoding="utf-8")
+    out_j = tmp_path / f"cyc_w{workers}.json"
+    rc = tgv_main(
+        [
+            "--policy-bundle",
+            str(BIO_BUNDLE_PATH),
+            "--ingest-jsonl",
+            str(stream),
+            "--workers",
+            str(workers),
+            "--format",
+            "json",
+            "--json-output",
+            str(out_j),
+            "--quiet",
+        ]
+    )
+    assert rc == 1
+    rep = json.loads(out_j.read_text(encoding="utf-8"))
+    assert rep["counts"]["rejected"] == 1
+    pb = {it["code"]: it for it in rep["resolution_playbook"]}
+    assert pb["dag_cycle_violation"]["sample_record_ids"] == ["e_second"]
+
+
+@pytest.mark.parametrize("workers", [1, 4, 8])
+def test_audit_point9_mus_error_zero_rejects_exits_1(tmp_path: Path, workers: int) -> None:
+    import os
+    import subprocess
+    import sys
+
+    # Inject a deterministic SubsetComputer.mus failure via sitecustomize in subprocesses
+    # (applies cleanly to both main process and spawned worker processes) while keeping
+    # real clingo, real AssumptionPreprocessor, and real TGV CLI end-to-end execution.
+    hook_dir = tmp_path / "mus_hook"
+    hook_dir.mkdir()
+    (hook_dir / "sitecustomize.py").write_text(
+        "from clingexplaid.unsat import SubsetComputer\n"
+        "def _boom(self, *args, **kwargs):\n"
+        "    raise RuntimeError('injected_mus_failure')\n"
+        "SubsetComputer.mus = _boom\n",
+        encoding="utf-8",
+    )
+
+    stream = tmp_path / f"q_w{workers}.jsonl"
+    stream.write_text(
+        "\n".join(
+            [
+                json.dumps({"id": "d1", "kind": "entity", "type": "drug", "attrs": {"entity_id": "DRUG_01", "label": "D1"}}),
+                json.dumps({"id": "c1", "kind": "entity", "type": "condition", "attrs": {"entity_id": "COND_01", "label": "C1"}}),
+                json.dumps({"id": "t1", "kind": "relation", "type": "treats", "attrs": {"edge_id": "T1", "population": "adult", "evidence_grade": "high"}, "roles": {"agent": "DRUG_01", "target": "COND_01"}}),
+                json.dumps({"id": "ci1", "kind": "relation", "type": "contraindicated_in", "attrs": {"edge_id": "CI1", "population": "adult", "evidence_grade": "high"}, "roles": {"agent": "DRUG_01", "target": "COND_01"}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out_j = tmp_path / f"mus_w{workers}.json"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{hook_dir}{os.pathsep}{ROOT / 'src'}"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "typedb_graph_validator.cli",
+            "--policy-bundle",
+            str(BIO_BUNDLE_PATH),
+            "--ingest-jsonl",
+            str(stream),
+            "--workers",
+            str(workers),
+            "--read-only",
+            "--format",
+            "json",
+            "--json-output",
+            str(out_j),
+            "--quiet",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 1, f"expected exit 1, got {proc.returncode}; stderr={proc.stderr}"
+    rep = json.loads(out_j.read_text(encoding="utf-8"))
+    assert rep["overall_status"] == "FAIL"
+    assert rep["counts"]["rejected"] == 0
+    assert rep["counts"]["quarantined"] >= 1
+    mus_errs = rep["stats"].get("mus_errors") or []
+    assert len(mus_errs) >= 1 and any("injected_mus_failure" in e for e in mus_errs)
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_readonly_retain_records_false_matches_full_report_and_exit_code(tmp_path: Path, workers: int) -> None:
+    stream = ROOT / "examples" / "biomedical_clinical" / "ingest_stream.jsonl"
+    out_no_exp = tmp_path / f"ro_noexp_w{workers}.json"
+    out_with_exp = tmp_path / f"ro_exp_w{workers}.json"
+    exp_dir = tmp_path / f"exp_w{workers}"
+
+    rc_no_exp = tgv_main(
+        [
+            "--policy-bundle",
+            str(BIO_BUNDLE_PATH),
+            "--ingest-jsonl",
+            str(stream),
+            "--workers",
+            str(workers),
+            "--read-only",
+            "--format",
+            "json",
+            "--json-output",
+            str(out_no_exp),
+            "--quiet",
+        ]
+    )
+    rc_with_exp = tgv_main(
+        [
+            "--policy-bundle",
+            str(BIO_BUNDLE_PATH),
+            "--ingest-jsonl",
+            str(stream),
+            "--workers",
+            str(workers),
+            "--read-only",
+            "--export-dir",
+            str(exp_dir),
+            "--format",
+            "json",
+            "--json-output",
+            str(out_with_exp),
+            "--quiet",
+        ]
+    )
+    d_no_exp = json.loads(out_no_exp.read_text(encoding="utf-8"))
+    d_with_exp = json.loads(out_with_exp.read_text(encoding="utf-8"))
+    assert rc_no_exp == rc_with_exp
+    assert d_no_exp["overall_status"] == d_with_exp["overall_status"]
+    assert d_no_exp["counts"] == d_with_exp["counts"]
+    assert d_no_exp["top_blocking_dependencies"] == d_with_exp["top_blocking_dependencies"]
+    assert d_no_exp["schema_gap_proposals"] == d_with_exp["schema_gap_proposals"]
+    pb_no_exp = d_no_exp["resolution_playbook"]
+    pb_with_exp = [
+        {**item, "recommended_action": item["recommended_action"].replace(str(exp_dir), "<export_dir>")}
+        for item in d_with_exp["resolution_playbook"]
+    ]
+    assert pb_no_exp == pb_with_exp

@@ -7,12 +7,13 @@ updates instead of resending the entire key map on every batch.
 
 from __future__ import annotations
 
+import json
 import time
 import zlib
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from typedb_graph_validator.bundle import PolicyBundle
 from typedb_graph_validator.dag_index import IncrementalDAGIndex
@@ -51,6 +52,55 @@ def _primary_anchor_key(rec: DeltaRecord) -> str:
     return rec.record_id
 
 
+def iter_raw_jsonl_batches(jsonl_path: str | Path, batch_size: int = 2000) -> Iterator[list[str]]:
+    """Stream raw JSONL line batches without building ``DeltaRecord`` objects on the coordinator."""
+    p = Path(jsonl_path)
+    if not p.exists():
+        raise ValueError(f"Ingestion JSONL file does not exist: {p}")
+    bsz = max(1, int(batch_size))
+    cur: list[str] = []
+    with p.open("r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            st = raw_line.strip()
+            if not st or st.startswith("#"):
+                continue
+            cur.append(st)
+            if len(cur) >= bsz:
+                yield cur
+                cur = []
+    if cur:
+        yield cur
+
+
+def _route_raw_line(raw_line: str, bundle_key_attrs: dict[str, list[str]], workers: int) -> tuple[str, int]:
+    d = json.loads(raw_line)
+    kind = str(d.get("kind") or "entity").strip().lower()
+    if kind == "relation":
+        roles = d.get("roles") or {}
+        if roles:
+            first_role = min(roles.keys())
+            pvals = roles[first_role]
+            if isinstance(pvals, (list, tuple)) and pvals:
+                return kind, _shard_for_key(str(pvals[0]), workers)
+            if pvals is not None and not isinstance(pvals, (list, tuple)):
+                return kind, _shard_for_key(str(pvals), workers)
+    kv = d.get("key_value")
+    if kv is not None:
+        return kind, _shard_for_key(str(kv), workers)
+    tname = str(d.get("type_name") or d.get("type") or "")
+    attrs = d.get("attributes") or d.get("attrs") or {}
+    for kattr in bundle_key_attrs.get(tname, ()):
+        av = attrs.get(kattr)
+        if av is not None:
+            if isinstance(av, (list, tuple)):
+                if av:
+                    return kind, _shard_for_key(str(av[0]), workers)
+            else:
+                return kind, _shard_for_key(str(av), workers)
+    rid = str(d.get("record_id") or d.get("id") or "")
+    return kind, _shard_for_key(rid, workers)
+
+
 def _init_worker(
     bundle_dict: dict[str, Any],
     shard_db_base: str | None,
@@ -58,6 +108,8 @@ def _init_worker(
     sid: int,
     acyclic_rel_types: set[str],
     playable_types: set[str],
+    seed_db_path: str | None = None,
+    retain_records: bool = True,
 ) -> None:
     """Initialize a persistent worker process bound 1-to-1 to shard ``sid``."""
     global _WORKER_GATE, _WORKER_STORE, _WORKER_SHARD_ID, _WORKER_ACYCLIC_TYPES, _WORKER_PLAYABLE_TYPES
@@ -68,13 +120,114 @@ def _init_worker(
     # Disable per-shard DAG cycle enforcement: coordinator enforces global cross-shard DAG
     bundle.rbox_rules = dict(bundle.rbox_rules)
     bundle.rbox_rules["acyclic_relations"] = []
+    shard_existed = False
     if shard_db_base is not None:
         shard_path = Path(shard_db_base) / f"shard_{_WORKER_SHARD_ID}.sqlite"
-        _WORKER_STORE = SQLiteTriageStore(shard_path, read_only=read_only)
+        shard_existed = shard_path.exists()
+        _WORKER_STORE = SQLiteTriageStore(shard_path, read_only=read_only, retain_records=retain_records)
     else:
-        _WORKER_STORE = InMemoryTriageStore()
+        _WORKER_STORE = InMemoryTriageStore(retain_records=retain_records)
+    if seed_db_path is not None and (read_only or not shard_existed):
+        sp = Path(seed_db_path)
+        if sp.exists():
+            seed_ro = SQLiteTriageStore(sp, read_only=True, retain_records=retain_records)
+            try:
+                assert seed_ro._overlay is not None
+                _WORKER_STORE.merge_state_from(seed_ro._overlay)
+            finally:
+                seed_ro.close()
     fetcher = InMemoryNeighborhoodFetcher()
     _WORKER_GATE = DeltaGate(bundle, store=_WORKER_STORE, fetcher=fetcher, read_only=read_only)
+
+
+def _format_worker_verdict(
+    verdict: GateVerdict,
+    *,
+    return_accepted: bool,
+    compact_non_accept: bool,
+    seq_by_id: dict[str, int],
+) -> dict[str, Any]:
+    assert _WORKER_GATE is not None and _WORKER_STORE is not None
+    if return_accepted:
+        acc_list = [t.to_dict() for t in verdict.accepted]
+        dag_acc = [
+            (seq_by_id.get(t.record.record_id, 10**9), t.to_dict())
+            for t in verdict.accepted
+            if t.record.type_name in _WORKER_ACYCLIC_TYPES
+        ]
+        acc_keys = [
+            (t.record.key_value, t.record.type_name)
+            for t in verdict.accepted
+            if t.record.key_value
+        ]
+        replayed_list = [t.to_dict() for t in verdict.replayed_verdicts]
+    else:
+        acc_list = []
+        dag_acc = [
+            (seq_by_id.get(t.record.record_id, 10**9), t.to_dict())
+            for t in verdict.accepted
+            if t.record.type_name in _WORKER_ACYCLIC_TYPES
+        ]
+        acc_keys = [
+            (t.record.key_value, t.record.type_name)
+            for t in verdict.accepted
+            if t.record.key_value and (t.record.kind == "entity" or t.record.type_name in _WORKER_PLAYABLE_TYPES)
+        ]
+        replayed_list = []
+
+    rem_def = int(_WORKER_STORE.counts()["deferred"])
+    if compact_non_accept:
+        return {
+            "shard_id": _WORKER_SHARD_ID,
+            "accepted": acc_list,
+            "accepted_count": len(verdict.accepted),
+            "dag_accepted": dag_acc,
+            "deferred": [],
+            "deferred_count": len(verdict.deferred),
+            "remaining_deferred": rem_def,
+            "quarantined": [],
+            "quarantined_count": len(verdict.quarantined),
+            "quarantined_summaries": [
+                (t.rule_id or t.reason_code, t.record.record_id, t.detail, t.conflicting_ids, t.mus)
+                for t in verdict.quarantined
+            ],
+            "schema_candidates": [],
+            "schema_candidates_count": len(verdict.schema_candidates),
+            "rejected": [],
+            "rejected_count": len(verdict.rejected),
+            "rejected_summaries": [
+                (t.reason_code, t.record.record_id, t.detail, t.mus)
+                for t in verdict.rejected
+            ],
+            "replayed_verdicts": replayed_list,
+            "replayed_count": len(verdict.replayed_verdicts),
+            "proposals": [p.to_dict() for p in _WORKER_GATE.list_schema_gap_proposals()],
+            "top_blocking": _WORKER_GATE.top_blocking_dependencies(limit=50),
+            "accepted_keys": acc_keys,
+            "mus_errors": list(verdict.stats.get("mus_errors") or []),
+        }
+
+    return {
+        "shard_id": _WORKER_SHARD_ID,
+        "accepted": acc_list,
+        "accepted_count": len(verdict.accepted),
+        "dag_accepted": dag_acc,
+        "deferred": [t.to_dict() for t in verdict.deferred],
+        "deferred_count": len(verdict.deferred),
+        "remaining_deferred": rem_def,
+        "quarantined": [t.to_dict() for t in verdict.quarantined],
+        "quarantined_count": len(verdict.quarantined),
+        "schema_candidates": [t.to_dict() for t in verdict.schema_candidates],
+        "schema_candidates_count": len(verdict.schema_candidates),
+        "rejected": [t.to_dict() for t in verdict.rejected],
+        "rejected_count": len(verdict.rejected),
+        "replayed_verdicts": replayed_list,
+        "replayed_count": len(verdict.replayed_verdicts),
+        "proposals": [p.to_dict() for p in _WORKER_GATE.list_schema_gap_proposals()],
+        "top_blocking": _WORKER_GATE.top_blocking_dependencies(limit=50),
+        "accepted_keys": acc_keys,
+        "mus_errors": list(verdict.stats.get("mus_errors") or []),
+    }
 
 
 def _worker_validate_shard(payload: dict[str, Any]) -> dict[str, Any]:
@@ -84,43 +237,56 @@ def _worker_validate_shard(payload: dict[str, Any]) -> dict[str, Any]:
     delta_keys: list[tuple[str, str]] = payload.get("delta_known_keys") or []
     if delta_keys:
         _WORKER_STORE.record_known_keys(delta_keys)
-    records = [DeltaRecord.from_dict(d) for d in payload["records"]]
+    raw_lines = payload.get("raw_lines")
+    if raw_lines is not None:
+        records = [DeltaRecord.from_dict(json.loads(s)) for s in raw_lines]
+    else:
+        records = [DeltaRecord.from_dict(d) for d in payload["records"]]
+    seq_indices: list[int] = payload.get("seq_indices") or list(range(len(records)))
+    seq_by_id = {rec.record_id: int(seq_indices[i]) for i, rec in enumerate(records)}
     batch_id = str(payload["batch_id"])
     return_accepted = bool(payload.get("return_accepted", True))
+    compact_non_accept = bool(payload.get("compact_non_accept", False))
     verdict = _WORKER_GATE.validate_batch(DeltaBatch(batch_id=batch_id, records=records))
-    if return_accepted:
-        acc_list = [t.to_dict() for t in verdict.accepted]
-        dag_acc = [t.to_dict() for t in verdict.accepted if t.record.type_name in _WORKER_ACYCLIC_TYPES]
-        acc_keys = [
-            (t.record.key_value, t.record.type_name)
-            for t in verdict.accepted
-            if t.record.key_value
-        ]
-        replayed_list = [t.to_dict() for t in verdict.replayed_verdicts]
-    else:
-        acc_list = []
-        dag_acc = [t.to_dict() for t in verdict.accepted if t.record.type_name in _WORKER_ACYCLIC_TYPES]
-        acc_keys = [
-            (t.record.key_value, t.record.type_name)
-            for t in verdict.accepted
-            if t.record.key_value and (t.record.kind == "entity" or t.record.type_name in _WORKER_PLAYABLE_TYPES)
-        ]
-        replayed_list = []
-    return {
-        "shard_id": _WORKER_SHARD_ID,
-        "accepted": acc_list,
-        "accepted_count": len(verdict.accepted),
-        "dag_accepted": dag_acc,
-        "deferred": [t.to_dict() for t in verdict.deferred],
-        "quarantined": [t.to_dict() for t in verdict.quarantined],
-        "schema_candidates": [t.to_dict() for t in verdict.schema_candidates],
-        "rejected": [t.to_dict() for t in verdict.rejected],
-        "replayed_verdicts": replayed_list,
-        "replayed_count": len(verdict.replayed_verdicts),
-        "proposals": [p.to_dict() for p in _WORKER_GATE.list_schema_gap_proposals()],
-        "top_blocking": _WORKER_GATE.top_blocking_dependencies(limit=50),
-        "accepted_keys": acc_keys,
-    }
+    return _format_worker_verdict(
+        verdict,
+        return_accepted=return_accepted,
+        compact_non_accept=compact_non_accept,
+        seq_by_id=seq_by_id,
+    )
+
+
+def _worker_replay_delta(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Ingest cross-shard ``delta_known_keys`` and replay any deferred records now unblocked."""
+    global _WORKER_GATE, _WORKER_STORE
+    assert _WORKER_GATE is not None and _WORKER_STORE is not None
+    delta_keys: list[tuple[str, str]] = payload.get("delta_known_keys") or []
+    if not delta_keys:
+        return None
+    _WORKER_STORE.record_known_keys(delta_keys)
+    ready_recs = _WORKER_STORE.pop_ready_for_keys([k for k, _ in delta_keys])
+    if not ready_recs:
+        return None
+    seq_by_id = {rec.record_id: i for i, rec in enumerate(ready_recs)}
+    batch_id = str(payload["batch_id"])
+    return_accepted = bool(payload.get("return_accepted", True))
+    compact_non_accept = bool(payload.get("compact_non_accept", False))
+    sub = _WORKER_GATE.validate_batch(DeltaBatch(batch_id=batch_id, records=ready_recs))
+    # Count every popped record (whether accepted, re-deferred, quarantined, or rejected) as replayed
+    if not sub.replayed_verdicts:
+        for bkt in (sub.accepted, sub.deferred, sub.quarantined, sub.schema_candidates, sub.rejected):
+            sub.replayed_verdicts.extend(bkt)
+    return _format_worker_verdict(
+        sub,
+        return_accepted=return_accepted,
+        compact_non_accept=compact_non_accept,
+        seq_by_id=seq_by_id,
+    )
+
+
+def _worker_deferred_count(_unused: int) -> int:
+    assert _WORKER_STORE is not None
+    return int(_WORKER_STORE.counts()["deferred"])
 
 
 def _worker_flush_deferred(_unused: int) -> list[dict[str, Any]]:
@@ -154,19 +320,44 @@ class PartitionedDeltaGate:
         triage_dir: str | Path | None = None,
         read_only: bool = False,
         track_exports: bool = True,
+        seed_db_path: str | Path | None = None,
+        max_replay_depth: int = 8,
     ) -> None:
         self.bundle = bundle
         self.workers = max(1, int(workers))
         self.read_only = bool(read_only)
         self.track_exports = bool(track_exports)
+        self.max_replay_depth = max(1, int(max_replay_depth))
+        self._retain_records = not (self.read_only and not self.track_exports)
+
+        # Point 2: Validate bundle, OWL guards, strict census, forbidden_values, and asp_rules
+        # in the MAIN process BEFORE spawning any workers (clean ValueError even on empty input!).
+        DeltaGate(bundle, store=InMemoryTriageStore(retain_records=False), read_only=self.read_only)
+
         self.triage_dir = Path(triage_dir) if triage_dir is not None else None
+        seed_str: str | None = None
+        if seed_db_path is not None and Path(seed_db_path).exists():
+            seed_str = str(Path(seed_db_path))
+        coord_existed = False
         if self.triage_dir is not None and not self.read_only:
             self.triage_dir.mkdir(parents=True, exist_ok=True)
-        self._coord_store = (
-            SQLiteTriageStore(self.triage_dir / "coordinator.sqlite", read_only=self.read_only)
-            if self.triage_dir is not None
-            else InMemoryTriageStore()
-        )
+        if self.triage_dir is not None:
+            coord_path = self.triage_dir / "coordinator.sqlite"
+            coord_existed = coord_path.exists()
+            self._coord_store: Any = SQLiteTriageStore(
+                coord_path,
+                read_only=self.read_only,
+                retain_records=self._retain_records,
+            )
+        else:
+            self._coord_store = InMemoryTriageStore(retain_records=self._retain_records)
+        if seed_str is not None and (self.read_only or not coord_existed):
+            seed_ro = SQLiteTriageStore(seed_str, read_only=True, retain_records=self._retain_records)
+            try:
+                assert seed_ro._overlay is not None
+                self._coord_store.merge_state_from(seed_ro._overlay)
+            finally:
+                seed_ro.close()
         og = bundle.owl_import_guards or bundle.rbox_rules.get("owl_import_guards") or {}
         self._allow_reflexive_rels: frozenset[str] = frozenset(
             str(r) for r in (og.get("allow_reflexive_relations") or ())
@@ -215,12 +406,27 @@ class PartitionedDeltaGate:
                 max_workers=1,
                 mp_context=ctx,
                 initializer=_init_worker,
-                initargs=(b_dict, db_base, self.read_only, sid, acyclic_rel_types, playable_types),
+                initargs=(
+                    b_dict,
+                    db_base,
+                    self.read_only,
+                    sid,
+                    acyclic_rel_types,
+                    playable_types,
+                    seed_str,
+                    self._retain_records,
+                ),
             )
             for sid in range(self.workers)
         ]
         self._key_log: list[tuple[str, str]] = []
         self._worker_cursor: dict[int, int] = {sid: 0 for sid in range(self.workers)}
+        def_futs = [self._pools[sid].submit(_worker_deferred_count, sid) for sid in range(self.workers)]
+        self._worker_deferred: dict[int, int] = {sid: int(def_futs[sid].result()) for sid in range(self.workers)}
+
+    def remaining_deferred_count(self) -> int:
+        """Return the exact current count of parked deferred records across all shards."""
+        return sum(self._worker_deferred.values())
 
     def _merge_proposal_dicts(self, prop_dicts: list[dict[str, Any]]) -> None:
         # Replace shard snapshots by tracking max occurrence delta cleanly via signature union
@@ -257,12 +463,106 @@ class PartitionedDeltaGate:
                 rec.key_value = str(vals[0])
                 return
 
+    def _run_cross_shard_replay(
+        self,
+        batch_tag: str,
+        *,
+        return_accepted: bool,
+        compact: bool,
+        verdict: GateVerdict,
+        rel_accepted_candidates: list[TriagedRecord],
+        rel_dag_candidates: list[tuple[int, TriagedRecord]],
+        rej_summaries: list[tuple[Any, ...]] | None,
+        q_summaries: list[tuple[Any, ...]] | None,
+        mus_errors: list[str],
+        next_seq_base: int,
+    ) -> None:
+        if self.read_only or self.remaining_deferred_count() == 0:
+            return
+        seq_cur = next_seq_base
+        for depth in range(self.max_replay_depth):
+            log_len = len(self._key_log)
+            futs = []
+            for sid in range(self.workers):
+                if self._worker_deferred.get(sid, 0) <= 0:
+                    continue
+                cur = self._worker_cursor[sid]
+                if cur >= log_len:
+                    continue
+                delta = self._key_log[cur:log_len]
+                self._worker_cursor[sid] = log_len
+                futs.append(
+                    self._pools[sid].submit(
+                        _worker_replay_delta,
+                        {
+                            "batch_id": f"{batch_tag}:xreplay{depth + 1}:s{sid}",
+                            "delta_known_keys": delta,
+                            "return_accepted": return_accepted,
+                            "compact_non_accept": compact,
+                        },
+                    )
+                )
+            if not futs:
+                break
+            grew = False
+            for fut in futs:
+                res = fut.result()
+                if res is None:
+                    continue
+                self._worker_deferred[int(res["shard_id"])] = int(res["remaining_deferred"])
+                if res.get("mus_errors"):
+                    mus_errors.extend(res["mus_errors"])
+                for k, tname in res["accepted_keys"]:
+                    if k not in self._known_keys:
+                        self._known_keys[k] = tname
+                        self._key_log.append((k, tname))
+                        grew = True
+                if return_accepted:
+                    acc_objs = [_reconstruct_triaged(d) for d in res["accepted"]]
+                    rel_accepted_candidates.extend(
+                        t for t in acc_objs if t.record.kind == "relation"
+                    )
+                    verdict.accepted.extend(
+                        t for t in acc_objs if t.record.kind != "relation"
+                    )
+                    verdict.replayed_verdicts.extend(_reconstruct_triaged(d) for d in res["replayed_verdicts"])
+                else:
+                    verdict.accepted_count = (verdict.accepted_count or 0) + int(res["accepted_count"])
+                    verdict.replayed_count = (verdict.replayed_count or 0) + int(res["replayed_count"])
+                for sidx, d in res["dag_accepted"]:
+                    rel_dag_candidates.append((seq_cur + int(sidx), _reconstruct_triaged(d)))
+                seq_cur += 10000
+                if compact and rej_summaries is not None and q_summaries is not None:
+                    verdict.quarantined_count = (verdict.quarantined_count or 0) + int(res["quarantined_count"])
+                    verdict.rejected_count = (verdict.rejected_count or 0) + int(res["rejected_count"])
+                    verdict.schema_candidates_count = (verdict.schema_candidates_count or 0) + int(res["schema_candidates_count"])
+                    rej_summaries.extend(res["rejected_summaries"])
+                    q_summaries.extend(res["quarantined_summaries"])
+                else:
+                    d_items = [_reconstruct_triaged(d) for d in res["deferred"]]
+                    q_items = [_reconstruct_triaged(d) for d in res["quarantined"]]
+                    r_items = [_reconstruct_triaged(d) for d in res["rejected"]]
+                    verdict.deferred.extend(d_items)
+                    verdict.quarantined.extend(q_items)
+                    verdict.schema_candidates.extend(_reconstruct_triaged(d) for d in res["schema_candidates"])
+                    verdict.rejected.extend(r_items)
+                    if self.track_exports:
+                        self._all_deferred.extend(d_items)
+                        self._all_quarantined.extend(q_items)
+                        self._all_rejected.extend(r_items)
+                self._merge_proposal_dicts(res["proposals"])
+                for dep, cnt in res["top_blocking"]:
+                    self._blocking_counter[dep] = max(self._blocking_counter[dep], int(cnt))
+            if not grew or self.remaining_deferred_count() == 0:
+                break
+
     def _broadcast_delta_keys(
         self,
         records_by_shard: dict[int, list[dict[str, Any]]],
         batch_tag: str,
         *,
         return_accepted: bool = True,
+        seq_by_shard: dict[int, list[int]] | None = None,
     ) -> list[dict[str, Any]]:
         """Dispatch slices to their dedicated persistent worker, sending ONLY unseen delta keys."""
         log_len = len(self._key_log)
@@ -271,17 +571,15 @@ class PartitionedDeltaGate:
             cur = self._worker_cursor[sid]
             delta = self._key_log[cur:log_len]
             self._worker_cursor[sid] = log_len
-            futures.append(
-                self._pools[sid].submit(
-                    _worker_validate_shard,
-                    {
-                        "records": recs,
-                        "batch_id": f"{batch_tag}:s{sid}",
-                        "delta_known_keys": delta,
-                        "return_accepted": return_accepted,
-                    },
-                )
-            )
+            pl: dict[str, Any] = {
+                "records": recs,
+                "batch_id": f"{batch_tag}:s{sid}",
+                "delta_known_keys": delta,
+                "return_accepted": return_accepted,
+            }
+            if seq_by_shard is not None:
+                pl["seq_indices"] = seq_by_shard[sid]
+            futures.append(self._pools[sid].submit(_worker_validate_shard, pl))
         return [fut.result() for fut in futures]
 
     def validate_batch(self, batch: DeltaBatch, *, return_accepted: bool = True) -> GateVerdict:
@@ -295,16 +593,27 @@ class PartitionedDeltaGate:
         for rec in batch.records:
             self._fill_key_value(rec)
 
-        entities = [r for r in batch.records if r.kind == "entity"]
-        relations = [r for r in batch.records if r.kind == "relation"]
+        entities = [(i, r) for i, r in enumerate(batch.records) if r.kind == "entity"]
+        relations = [(i, r) for i, r in enumerate(batch.records) if r.kind == "relation"]
+        mus_errors: list[str] = []
 
         # Stage 1: Partition entities across persistent workers
         if entities:
             ent_shards: dict[int, list[dict[str, Any]]] = defaultdict(list)
-            for rec in entities:
+            ent_seqs: dict[int, list[int]] = defaultdict(list)
+            for seq_i, rec in entities:
                 sid = _shard_for_key(_primary_anchor_key(rec), self.workers)
                 ent_shards[sid].append(rec.to_dict())
-            for res in self._broadcast_delta_keys(ent_shards, f"{batch.batch_id}:e", return_accepted=return_accepted):
+                ent_seqs[sid].append(seq_i)
+            for res in self._broadcast_delta_keys(
+                ent_shards,
+                f"{batch.batch_id}:e",
+                return_accepted=return_accepted,
+                seq_by_shard=ent_seqs,
+            ):
+                self._worker_deferred[int(res["shard_id"])] = int(res["remaining_deferred"])
+                if res.get("mus_errors"):
+                    mus_errors.extend(res["mus_errors"])
                 for k, tname in res["accepted_keys"]:
                     if k not in self._known_keys:
                         self._known_keys[k] = tname
@@ -332,13 +641,23 @@ class PartitionedDeltaGate:
 
         # Stage 2: Partition relations across persistent workers (sending only new delta keys!)
         rel_accepted_candidates: list[TriagedRecord] = []
-        rel_dag_candidates: list[TriagedRecord] = []
+        rel_dag_candidates_seq: list[tuple[int, TriagedRecord]] = []
         if relations:
             rel_shards: dict[int, list[dict[str, Any]]] = defaultdict(list)
-            for rec in relations:
+            rel_seqs: dict[int, list[int]] = defaultdict(list)
+            for seq_i, rec in relations:
                 sid = _shard_for_key(_primary_anchor_key(rec), self.workers)
                 rel_shards[sid].append(rec.to_dict())
-            for res in self._broadcast_delta_keys(rel_shards, f"{batch.batch_id}:r", return_accepted=return_accepted):
+                rel_seqs[sid].append(seq_i)
+            for res in self._broadcast_delta_keys(
+                rel_shards,
+                f"{batch.batch_id}:r",
+                return_accepted=return_accepted,
+                seq_by_shard=rel_seqs,
+            ):
+                self._worker_deferred[int(res["shard_id"])] = int(res["remaining_deferred"])
+                if res.get("mus_errors"):
+                    mus_errors.extend(res["mus_errors"])
                 for k, tname in res["accepted_keys"]:
                     if k not in self._known_keys:
                         self._known_keys[k] = tname
@@ -346,12 +665,12 @@ class PartitionedDeltaGate:
                 if return_accepted:
                     acc_objs = [_reconstruct_triaged(d) for d in res["accepted"]]
                     rel_accepted_candidates.extend(acc_objs)
-                    rel_dag_candidates.extend(t for t in acc_objs if t.record.type_name in self._acyclic_by_rel)
                     verdict.replayed_verdicts.extend(_reconstruct_triaged(d) for d in res["replayed_verdicts"])
                 else:
                     verdict.accepted_count = (verdict.accepted_count or 0) + int(res["accepted_count"])
                     verdict.replayed_count = (verdict.replayed_count or 0) + int(res["replayed_count"])
-                    rel_dag_candidates.extend(_reconstruct_triaged(d) for d in res["dag_accepted"])
+                for sidx, d in res["dag_accepted"]:
+                    rel_dag_candidates_seq.append((int(sidx), _reconstruct_triaged(d)))
                 d_items = [_reconstruct_triaged(d) for d in res["deferred"]]
                 q_items = [_reconstruct_triaged(d) for d in res["quarantined"]]
                 r_items = [_reconstruct_triaged(d) for d in res["rejected"]]
@@ -366,6 +685,24 @@ class PartitionedDeltaGate:
                 self._merge_proposal_dicts(res["proposals"])
                 for dep, cnt in res["top_blocking"]:
                     self._blocking_counter[dep] = max(self._blocking_counter[dep], int(cnt))
+
+        # Cross-shard replay for deferred records unblocked by keys accepted in other shards!
+        self._run_cross_shard_replay(
+            batch.batch_id,
+            return_accepted=return_accepted,
+            compact=False,
+            verdict=verdict,
+            rel_accepted_candidates=rel_accepted_candidates,
+            rel_dag_candidates=rel_dag_candidates_seq,
+            rej_summaries=None,
+            q_summaries=None,
+            mus_errors=mus_errors,
+            next_seq_base=len(batch.records),
+        )
+
+        # Deterministic input-order sorting before global DAG cycle check (Point 8)
+        rel_dag_candidates_seq.sort(key=lambda pair: (pair[0], pair[1].record.record_id))
+        rel_dag_candidates = [tr for _s, tr in rel_dag_candidates_seq]
 
         # Coordinator-level GLOBAL acyclic DAG check across ALL shards
         dag_edges_by_rel: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
@@ -451,6 +788,256 @@ class PartitionedDeltaGate:
             "elapsed_ms": round(elapsed_ms, 2),
             "edges_per_sec": round(len(batch.records) / max(elapsed_ms / 1000.0, 1e-6), 1),
         }
+        if mus_errors:
+            verdict.stats["mus_errors"] = mus_errors
+        return verdict
+
+    def _broadcast_raw_lines(
+        self,
+        lines_by_shard: dict[int, list[str]],
+        batch_tag: str,
+        *,
+        return_accepted: bool,
+        compact_non_accept: bool,
+        seq_by_shard: dict[int, list[int]] | None = None,
+    ) -> list[dict[str, Any]]:
+        log_len = len(self._key_log)
+        futures = []
+        for sid, rlines in sorted(lines_by_shard.items()):
+            cur = self._worker_cursor[sid]
+            delta = self._key_log[cur:log_len]
+            self._worker_cursor[sid] = log_len
+            pl: dict[str, Any] = {
+                "raw_lines": rlines,
+                "batch_id": f"{batch_tag}:s{sid}",
+                "delta_known_keys": delta,
+                "return_accepted": return_accepted,
+                "compact_non_accept": compact_non_accept,
+            }
+            if seq_by_shard is not None:
+                pl["seq_indices"] = seq_by_shard[sid]
+            futures.append(self._pools[sid].submit(_worker_validate_shard, pl))
+        return [fut.result() for fut in futures]
+
+    def validate_raw_lines(
+        self,
+        raw_lines: list[str],
+        batch_id: str,
+        *,
+        return_accepted: bool = False,
+    ) -> GateVerdict:
+        """Route raw JSONL strings to persistent workers that parse JSON in parallel."""
+        t0 = time.perf_counter()
+        compact = (not return_accepted) and (not self.track_exports)
+        verdict = GateVerdict(batch_id=batch_id, schema_hash=self.bundle.schema_hash)
+        verdict.accepted_count = 0 if not return_accepted else None
+        verdict.replayed_count = 0 if not return_accepted else None
+        if compact:
+            verdict.deferred_count = 0
+            verdict.quarantined_count = 0
+            verdict.rejected_count = 0
+            verdict.schema_candidates_count = 0
+
+        ent_shards: dict[int, list[str]] = defaultdict(list)
+        ent_seqs: dict[int, list[int]] = defaultdict(list)
+        rel_shards: dict[int, list[str]] = defaultdict(list)
+        rel_seqs: dict[int, list[int]] = defaultdict(list)
+        for seq_i, line in enumerate(raw_lines):
+            kind, sid = _route_raw_line(line, self.bundle.key_attrs, self.workers)
+            if kind == "relation":
+                rel_shards[sid].append(line)
+                rel_seqs[sid].append(seq_i)
+            else:
+                ent_shards[sid].append(line)
+                ent_seqs[sid].append(seq_i)
+
+        rej_summaries: list[tuple[Any, ...]] = []
+        q_summaries: list[tuple[Any, ...]] = []
+        mus_errors: list[str] = []
+
+        if ent_shards:
+            for res in self._broadcast_raw_lines(
+                ent_shards,
+                f"{batch_id}:e",
+                return_accepted=return_accepted,
+                compact_non_accept=compact,
+                seq_by_shard=ent_seqs,
+            ):
+                self._worker_deferred[int(res["shard_id"])] = int(res["remaining_deferred"])
+                if res.get("mus_errors"):
+                    mus_errors.extend(res["mus_errors"])
+                for k, tname in res["accepted_keys"]:
+                    if k not in self._known_keys:
+                        self._known_keys[k] = tname
+                        self._key_log.append((k, tname))
+                if return_accepted:
+                    verdict.accepted.extend(_reconstruct_triaged(d) for d in res["accepted"])
+                    verdict.replayed_verdicts.extend(_reconstruct_triaged(d) for d in res["replayed_verdicts"])
+                else:
+                    verdict.accepted_count = (verdict.accepted_count or 0) + int(res["accepted_count"])
+                    verdict.replayed_count = (verdict.replayed_count or 0) + int(res["replayed_count"])
+                if compact:
+                    verdict.deferred_count = (verdict.deferred_count or 0) + int(res["deferred_count"])
+                    verdict.quarantined_count = (verdict.quarantined_count or 0) + int(res["quarantined_count"])
+                    verdict.rejected_count = (verdict.rejected_count or 0) + int(res["rejected_count"])
+                    verdict.schema_candidates_count = (verdict.schema_candidates_count or 0) + int(res["schema_candidates_count"])
+                    rej_summaries.extend(res["rejected_summaries"])
+                    q_summaries.extend(res["quarantined_summaries"])
+                else:
+                    d_items = [_reconstruct_triaged(d) for d in res["deferred"]]
+                    q_items = [_reconstruct_triaged(d) for d in res["quarantined"]]
+                    r_items = [_reconstruct_triaged(d) for d in res["rejected"]]
+                    verdict.deferred.extend(d_items)
+                    verdict.quarantined.extend(q_items)
+                    verdict.schema_candidates.extend(_reconstruct_triaged(d) for d in res["schema_candidates"])
+                    verdict.rejected.extend(r_items)
+                    if self.track_exports:
+                        self._all_deferred.extend(d_items)
+                        self._all_quarantined.extend(q_items)
+                        self._all_rejected.extend(r_items)
+                self._merge_proposal_dicts(res["proposals"])
+                for dep, cnt in res["top_blocking"]:
+                    self._blocking_counter[dep] = max(self._blocking_counter[dep], int(cnt))
+
+        rel_dag_candidates_seq: list[tuple[int, TriagedRecord]] = []
+        rel_accepted_candidates: list[TriagedRecord] = []
+        if rel_shards:
+            for res in self._broadcast_raw_lines(
+                rel_shards,
+                f"{batch_id}:r",
+                return_accepted=return_accepted,
+                compact_non_accept=compact,
+                seq_by_shard=rel_seqs,
+            ):
+                self._worker_deferred[int(res["shard_id"])] = int(res["remaining_deferred"])
+                if res.get("mus_errors"):
+                    mus_errors.extend(res["mus_errors"])
+                for k, tname in res["accepted_keys"]:
+                    if k not in self._known_keys:
+                        self._known_keys[k] = tname
+                        self._key_log.append((k, tname))
+                if return_accepted:
+                    acc_objs = [_reconstruct_triaged(d) for d in res["accepted"]]
+                    rel_accepted_candidates.extend(acc_objs)
+                    verdict.replayed_verdicts.extend(_reconstruct_triaged(d) for d in res["replayed_verdicts"])
+                else:
+                    verdict.accepted_count = (verdict.accepted_count or 0) + int(res["accepted_count"])
+                    verdict.replayed_count = (verdict.replayed_count or 0) + int(res["replayed_count"])
+                for sidx, d in res["dag_accepted"]:
+                    rel_dag_candidates_seq.append((int(sidx), _reconstruct_triaged(d)))
+                if compact:
+                    verdict.deferred_count = (verdict.deferred_count or 0) + int(res["deferred_count"])
+                    verdict.quarantined_count = (verdict.quarantined_count or 0) + int(res["quarantined_count"])
+                    verdict.rejected_count = (verdict.rejected_count or 0) + int(res["rejected_count"])
+                    verdict.schema_candidates_count = (verdict.schema_candidates_count or 0) + int(res["schema_candidates_count"])
+                    rej_summaries.extend(res["rejected_summaries"])
+                    q_summaries.extend(res["quarantined_summaries"])
+                else:
+                    d_items = [_reconstruct_triaged(d) for d in res["deferred"]]
+                    q_items = [_reconstruct_triaged(d) for d in res["quarantined"]]
+                    r_items = [_reconstruct_triaged(d) for d in res["rejected"]]
+                    verdict.deferred.extend(d_items)
+                    verdict.quarantined.extend(q_items)
+                    verdict.schema_candidates.extend(_reconstruct_triaged(d) for d in res["schema_candidates"])
+                    verdict.rejected.extend(r_items)
+                    if self.track_exports:
+                        self._all_deferred.extend(d_items)
+                        self._all_quarantined.extend(q_items)
+                        self._all_rejected.extend(r_items)
+                self._merge_proposal_dicts(res["proposals"])
+                for dep, cnt in res["top_blocking"]:
+                    self._blocking_counter[dep] = max(self._blocking_counter[dep], int(cnt))
+
+        # Cross-shard replay for deferred records unblocked by keys accepted in other shards!
+        self._run_cross_shard_replay(
+            batch_id,
+            return_accepted=return_accepted,
+            compact=compact,
+            verdict=verdict,
+            rel_accepted_candidates=rel_accepted_candidates,
+            rel_dag_candidates=rel_dag_candidates_seq,
+            rej_summaries=rej_summaries,
+            q_summaries=q_summaries,
+            mus_errors=mus_errors,
+            next_seq_base=len(raw_lines),
+        )
+
+        # Deterministic input-order sorting before global DAG cycle check (Point 8)
+        rel_dag_candidates_seq.sort(key=lambda pair: (pair[0], pair[1].record.record_id))
+        rel_dag_candidates = [tr for _s, tr in rel_dag_candidates_seq]
+
+        # Coordinator-level GLOBAL acyclic DAG check across ALL shards
+        dag_edges_by_rel: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+        for tr in rel_dag_candidates:
+            rec = tr.record
+            for rule in self._acyclic_by_rel.get(rec.type_name, []):
+                rk = str(rule["relation"])
+                for u in rec.roles.get(str(rule["from_role"])) or []:
+                    for v in rec.roles.get(str(rule["to_role"])) or []:
+                        dag_edges_by_rel[rk].append((rec.record_id, u, v))
+
+        cyclic_ids: dict[str, tuple[str, list[str]]] = {}
+        for rk, edges in dag_edges_by_rel.items():
+            allow_ref = rk in self._allow_reflexive_rels
+            for bad_id, path in self._dag_index.check_batch(rk, edges, allow_reflexive=allow_ref).items():
+                cyclic_ids[bad_id] = (rk, path)
+
+        new_dag_edges: list[tuple[str, str, str]] = []
+        iter_cands = rel_accepted_candidates if return_accepted else rel_dag_candidates
+        for tr in iter_cands:
+            rec = tr.record
+            if rec.record_id in cyclic_ids:
+                rk, path = cyclic_ids[rec.record_id]
+                detail_msg = f"Adding '{rec.record_id}' introduces cross-shard cycle on '{rk}': {' -> '.join(path)}."
+                rule_id = self._dag_rule_id_by_rel.get(rk, f"acyclic_{rk}")
+                rej = TriagedRecord(
+                    record=rec,
+                    disposition=TriageDisposition.REJECT,
+                    reason_code="dag_cycle_violation",
+                    detail=detail_msg,
+                    rule_id=rule_id,
+                    replayed_count=tr.replayed_count,
+                )
+                if return_accepted:
+                    verdict.rejected.append(rej)
+                else:
+                    verdict.accepted_count = max(0, (verdict.accepted_count or 0) - 1)
+                    if compact:
+                        verdict.rejected_count = (verdict.rejected_count or 0) + 1
+                        rej_summaries.append(("dag_cycle_violation", rec.record_id, detail_msg, []))
+                    else:
+                        verdict.rejected.append(rej)
+                if self.track_exports:
+                    self._all_rejected.append(rej)
+                self._coord_store.record_rejected(rej)
+            else:
+                if return_accepted:
+                    verdict.accepted.append(tr)
+                for rule in self._acyclic_by_rel.get(rec.type_name, []):
+                    rk = str(rule["relation"])
+                    allow_ref = bool(rule.get("allow_reflexive", False)) or (rk in self._allow_reflexive_rels)
+                    for u in rec.roles.get(str(rule["from_role"])) or []:
+                        for v in rec.roles.get(str(rule["to_role"])) or []:
+                            if allow_ref and u == v:
+                                continue
+                            self._dag_index.add_edge(rk, u, v, allow_reflexive=allow_ref)
+                            new_dag_edges.append((rk, u, v))
+        if new_dag_edges:
+            self._coord_store.record_dag_edges(new_dag_edges)
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        verdict.stats = {
+            "workers": self.workers,
+            "read_only": self.read_only,
+            "input_records": len(raw_lines),
+            "elapsed_ms": round(elapsed_ms, 2),
+            "edges_per_sec": round(len(raw_lines) / max(elapsed_ms / 1000.0, 1e-6), 1),
+        }
+        if compact:
+            verdict.stats["rejected_summaries"] = rej_summaries
+            verdict.stats["quarantined_summaries"] = q_summaries
+        if mus_errors:
+            verdict.stats["mus_errors"] = mus_errors
         return verdict
 
     def flush_deferred(self) -> list[TriagedRecord]:
@@ -464,6 +1051,7 @@ class PartitionedDeltaGate:
                 flushed.append(tr)
                 self._all_rejected.append(tr)
         self._all_deferred.clear()
+        self._worker_deferred = {sid: 0 for sid in range(self.workers)}
         return flushed
 
     def export_triage(self, out_dir: str | Path, *, min_gap_occurrences: int = 1) -> dict[str, Path]:
