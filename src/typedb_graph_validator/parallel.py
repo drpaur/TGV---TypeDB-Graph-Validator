@@ -35,6 +35,7 @@ _WORKER_STORE: Any = None
 _WORKER_SHARD_ID: int = -1
 _WORKER_ACYCLIC_TYPES: frozenset[str] = frozenset()
 _WORKER_PLAYABLE_TYPES: frozenset[str] = frozenset()
+_WORKER_SAMPLE_SEQS: dict[str, int] = {}
 
 
 def _shard_for_key(key: str, workers: int) -> int:
@@ -112,10 +113,11 @@ def _init_worker(
     retain_records: bool = True,
 ) -> None:
     """Initialize a persistent worker process bound 1-to-1 to shard ``sid``."""
-    global _WORKER_GATE, _WORKER_STORE, _WORKER_SHARD_ID, _WORKER_ACYCLIC_TYPES, _WORKER_PLAYABLE_TYPES
+    global _WORKER_GATE, _WORKER_STORE, _WORKER_SHARD_ID, _WORKER_ACYCLIC_TYPES, _WORKER_PLAYABLE_TYPES, _WORKER_SAMPLE_SEQS
     _WORKER_SHARD_ID = int(sid)
     _WORKER_ACYCLIC_TYPES = frozenset(acyclic_rel_types)
     _WORKER_PLAYABLE_TYPES = frozenset(playable_types)
+    _WORKER_SAMPLE_SEQS = {}
     bundle = PolicyBundle.from_dict(bundle_dict)
     # Disable per-shard DAG cycle enforcement: coordinator enforces global cross-shard DAG
     bundle.rbox_rules = dict(bundle.rbox_rules)
@@ -175,6 +177,18 @@ def _format_worker_verdict(
         ]
         replayed_list = []
 
+    for t in verdict.schema_candidates:
+        rid = t.record.record_id
+        sidx = seq_by_id.get(rid)
+        if sidx is not None and rid not in _WORKER_SAMPLE_SEQS:
+            _WORKER_SAMPLE_SEQS[rid] = int(sidx)
+    prop_list = [p.to_dict() for p in _WORKER_GATE.list_schema_gap_proposals()]
+    sample_seqs = {
+        rid: _WORKER_SAMPLE_SEQS[rid]
+        for pd in prop_list
+        for rid in pd["sample_record_ids"]
+        if rid in _WORKER_SAMPLE_SEQS
+    }
     rem_def = int(_WORKER_STORE.counts()["deferred"])
     if compact_non_accept:
         return {
@@ -201,8 +215,9 @@ def _format_worker_verdict(
             ],
             "replayed_verdicts": replayed_list,
             "replayed_count": len(verdict.replayed_verdicts),
-            "proposals": [p.to_dict() for p in _WORKER_GATE.list_schema_gap_proposals()],
-            "top_blocking": _WORKER_GATE.top_blocking_dependencies(limit=50),
+            "proposals": prop_list,
+            "proposal_sample_seqs": sample_seqs,
+            "top_blocking": _WORKER_GATE.top_blocking_dependencies(limit=200),
             "accepted_keys": acc_keys,
             "mus_errors": list(verdict.stats.get("mus_errors") or []),
         }
@@ -223,8 +238,9 @@ def _format_worker_verdict(
         "rejected_count": len(verdict.rejected),
         "replayed_verdicts": replayed_list,
         "replayed_count": len(verdict.replayed_verdicts),
-        "proposals": [p.to_dict() for p in _WORKER_GATE.list_schema_gap_proposals()],
-        "top_blocking": _WORKER_GATE.top_blocking_dependencies(limit=50),
+        "proposals": prop_list,
+        "proposal_sample_seqs": sample_seqs,
+        "top_blocking": _WORKER_GATE.top_blocking_dependencies(limit=200),
         "accepted_keys": acc_keys,
         "mus_errors": list(verdict.stats.get("mus_errors") or []),
     }
@@ -367,8 +383,11 @@ class PartitionedDeltaGate:
             self._dag_index.add_edge(rel, src, dst, allow_reflexive=(rel in self._allow_reflexive_rels))
         self._known_keys: dict[str, str] = {}
         self._pending_delta_keys: list[tuple[str, str]] = []
-        self._proposals: dict[str, SchemaGapProposal] = {}
-        self._blocking_counter: Counter[str] = Counter()
+        self._global_seq: int = 0
+        self._shard_proposals: dict[int, dict[str, dict[str, Any]]] = {}
+        self._shard_sample_seqs: dict[int, dict[str, int]] = {}
+        self._coord_proposals: dict[str, SchemaGapProposal] = {}
+        self._shard_blocking: dict[int, dict[str, int]] = {}
         self._all_deferred: list[TriagedRecord] = []
         self._all_quarantined: list[TriagedRecord] = []
         self._all_rejected: list[TriagedRecord] = []
@@ -428,31 +447,15 @@ class PartitionedDeltaGate:
         """Return the exact current count of parked deferred records across all shards."""
         return sum(self._worker_deferred.values())
 
-    def _merge_proposal_dicts(self, prop_dicts: list[dict[str, Any]]) -> None:
-        # Replace shard snapshots by tracking max occurrence delta cleanly via signature union
-        for pd in prop_dicts:
-            sig = pd["signature"]
-            occ = int(pd["occurrences"])
-            if sig not in self._proposals:
-                self._proposals[sig] = SchemaGapProposal(
-                    signature=sig,
-                    gap_kind=pd["gap_kind"],
-                    target=pd["target"],
-                    occurrences=occ,
-                    sample_record_ids=list(pd["sample_record_ids"][:5]),
-                    sample_values=list(pd["sample_values"][:10]),
-                    proposed_tql=pd["proposed_tql"],
-                    is_relaxing_or_additive=bool(pd.get("is_relaxing_or_additive", True)),
-                )
-            else:
-                ex = self._proposals[sig]
-                ex.occurrences = max(ex.occurrences, occ)
-                for sid in pd["sample_record_ids"]:
-                    if len(ex.sample_record_ids) < 5 and sid not in ex.sample_record_ids:
-                        ex.sample_record_ids.append(sid)
-                for sv in pd["sample_values"]:
-                    if len(ex.sample_values) < 10 and sv not in ex.sample_values:
-                        ex.sample_values.append(sv)
+    def _record_shard_snapshots(self, res: dict[str, Any]) -> None:
+        sid = int(res["shard_id"])
+        self._shard_proposals[sid] = {str(pd["signature"]): pd for pd in res["proposals"]}
+        s_seqs = res.get("proposal_sample_seqs") or {}
+        if s_seqs:
+            cur = self._shard_sample_seqs.setdefault(sid, {})
+            for rid, seq_v in s_seqs.items():
+                cur.setdefault(str(rid), int(seq_v))
+        self._shard_blocking[sid] = {str(dep): int(cnt) for dep, cnt in res["top_blocking"]}
 
     def _fill_key_value(self, rec: DeltaRecord) -> None:
         if rec.key_value:
@@ -550,9 +553,7 @@ class PartitionedDeltaGate:
                         self._all_deferred.extend(d_items)
                         self._all_quarantined.extend(q_items)
                         self._all_rejected.extend(r_items)
-                self._merge_proposal_dicts(res["proposals"])
-                for dep, cnt in res["top_blocking"]:
-                    self._blocking_counter[dep] = max(self._blocking_counter[dep], int(cnt))
+                self._record_shard_snapshots(res)
             if not grew or self.remaining_deferred_count() == 0:
                 break
 
@@ -593,8 +594,10 @@ class PartitionedDeltaGate:
         for rec in batch.records:
             self._fill_key_value(rec)
 
-        entities = [(i, r) for i, r in enumerate(batch.records) if r.kind == "entity"]
-        relations = [(i, r) for i, r in enumerate(batch.records) if r.kind == "relation"]
+        base_seq = self._global_seq
+        self._global_seq += len(batch.records)
+        entities = [(base_seq + i, r) for i, r in enumerate(batch.records) if r.kind == "entity"]
+        relations = [(base_seq + i, r) for i, r in enumerate(batch.records) if r.kind == "relation"]
         mus_errors: list[str] = []
 
         # Stage 1: Partition entities across persistent workers
@@ -635,9 +638,7 @@ class PartitionedDeltaGate:
                     self._all_deferred.extend(d_items)
                     self._all_quarantined.extend(q_items)
                     self._all_rejected.extend(r_items)
-                self._merge_proposal_dicts(res["proposals"])
-                for dep, cnt in res["top_blocking"]:
-                    self._blocking_counter[dep] = max(self._blocking_counter[dep], int(cnt))
+                self._record_shard_snapshots(res)
 
         # Stage 2: Partition relations across persistent workers (sending only new delta keys!)
         rel_accepted_candidates: list[TriagedRecord] = []
@@ -682,9 +683,7 @@ class PartitionedDeltaGate:
                     self._all_deferred.extend(d_items)
                     self._all_quarantined.extend(q_items)
                     self._all_rejected.extend(r_items)
-                self._merge_proposal_dicts(res["proposals"])
-                for dep, cnt in res["top_blocking"]:
-                    self._blocking_counter[dep] = max(self._blocking_counter[dep], int(cnt))
+                self._record_shard_snapshots(res)
 
         # Cross-shard replay for deferred records unblocked by keys accepted in other shards!
         self._run_cross_shard_replay(
@@ -697,7 +696,7 @@ class PartitionedDeltaGate:
             rej_summaries=None,
             q_summaries=None,
             mus_errors=mus_errors,
-            next_seq_base=len(batch.records),
+            next_seq_base=self._global_seq,
         )
 
         # Deterministic input-order sorting before global DAG cycle check (Point 8)
@@ -842,14 +841,16 @@ class PartitionedDeltaGate:
         ent_seqs: dict[int, list[int]] = defaultdict(list)
         rel_shards: dict[int, list[str]] = defaultdict(list)
         rel_seqs: dict[int, list[int]] = defaultdict(list)
+        base_seq = self._global_seq
+        self._global_seq += len(raw_lines)
         for seq_i, line in enumerate(raw_lines):
             kind, sid = _route_raw_line(line, self.bundle.key_attrs, self.workers)
             if kind == "relation":
                 rel_shards[sid].append(line)
-                rel_seqs[sid].append(seq_i)
+                rel_seqs[sid].append(base_seq + seq_i)
             else:
                 ent_shards[sid].append(line)
-                ent_seqs[sid].append(seq_i)
+                ent_seqs[sid].append(base_seq + seq_i)
 
         rej_summaries: list[tuple[Any, ...]] = []
         q_summaries: list[tuple[Any, ...]] = []
@@ -895,9 +896,7 @@ class PartitionedDeltaGate:
                         self._all_deferred.extend(d_items)
                         self._all_quarantined.extend(q_items)
                         self._all_rejected.extend(r_items)
-                self._merge_proposal_dicts(res["proposals"])
-                for dep, cnt in res["top_blocking"]:
-                    self._blocking_counter[dep] = max(self._blocking_counter[dep], int(cnt))
+                self._record_shard_snapshots(res)
 
         rel_dag_candidates_seq: list[tuple[int, TriagedRecord]] = []
         rel_accepted_candidates: list[TriagedRecord] = []
@@ -944,9 +943,7 @@ class PartitionedDeltaGate:
                         self._all_deferred.extend(d_items)
                         self._all_quarantined.extend(q_items)
                         self._all_rejected.extend(r_items)
-                self._merge_proposal_dicts(res["proposals"])
-                for dep, cnt in res["top_blocking"]:
-                    self._blocking_counter[dep] = max(self._blocking_counter[dep], int(cnt))
+                self._record_shard_snapshots(res)
 
         # Cross-shard replay for deferred records unblocked by keys accepted in other shards!
         self._run_cross_shard_replay(
@@ -959,7 +956,7 @@ class PartitionedDeltaGate:
             rej_summaries=rej_summaries,
             q_summaries=q_summaries,
             mus_errors=mus_errors,
-            next_seq_base=len(raw_lines),
+            next_seq_base=self._global_seq,
         )
 
         # Deterministic input-order sorting before global DAG cycle check (Point 8)
@@ -1051,6 +1048,7 @@ class PartitionedDeltaGate:
                 flushed.append(tr)
                 self._all_rejected.append(tr)
         self._all_deferred.clear()
+        self._shard_blocking.clear()
         self._worker_deferred = {sid: 0 for sid in range(self.workers)}
         return flushed
 
@@ -1064,13 +1062,83 @@ class PartitionedDeltaGate:
         )
 
     def list_schema_gap_proposals(self, min_occurrences: int = 1) -> list[SchemaGapProposal]:
-        return sorted(
-            (p for p in self._proposals.values() if p.occurrences >= min_occurrences),
-            key=lambda p: (-p.occurrences, p.signature),
-        )
+        seq_lookup: dict[str, int] = {}
+        for s_map in self._shard_sample_seqs.values():
+            for rid, sv in s_map.items():
+                if rid not in seq_lookup or sv < seq_lookup[rid]:
+                    seq_lookup[rid] = sv
+        merged_occ: dict[str, int] = {}
+        merged_meta: dict[str, dict[str, Any]] = {}
+        merged_sids: dict[str, set[str]] = defaultdict(set)
+        merged_svals: dict[str, list[str]] = defaultdict(list)
+
+        def _add_prop(sig: str, gap_kind: str, target: str, occ: int, sids: list[str], svals: list[str], tql: str, relax: bool) -> None:
+            merged_occ[sig] = merged_occ.get(sig, 0) + occ
+            if sig not in merged_meta:
+                merged_meta[sig] = {
+                    "signature": sig,
+                    "gap_kind": gap_kind,
+                    "target": target,
+                    "proposed_tql": tql,
+                    "is_relaxing_or_additive": relax,
+                }
+            for rid in sids:
+                merged_sids[sig].add(str(rid))
+            sv_list = merged_svals[sig]
+            for sv in svals:
+                if len(sv_list) < 10 and sv not in sv_list:
+                    sv_list.append(sv)
+
+        for sid in sorted(self._shard_proposals):
+            for sig, pd in self._shard_proposals[sid].items():
+                _add_prop(
+                    sig,
+                    pd["gap_kind"],
+                    pd["target"],
+                    int(pd["occurrences"]),
+                    list(pd["sample_record_ids"]),
+                    list(pd["sample_values"]),
+                    pd["proposed_tql"],
+                    bool(pd.get("is_relaxing_or_additive", True)),
+                )
+        for sig, cp in sorted(self._coord_proposals.items()):
+            _add_prop(
+                sig,
+                cp.gap_kind,
+                cp.target,
+                int(cp.occurrences),
+                list(cp.sample_record_ids),
+                list(cp.sample_values),
+                cp.proposed_tql,
+                bool(cp.is_relaxing_or_additive),
+            )
+
+        out: list[SchemaGapProposal] = []
+        for sig, occ in merged_occ.items():
+            if occ < min_occurrences:
+                continue
+            m = merged_meta[sig]
+            ordered_sids = sorted(merged_sids[sig], key=lambda rid: (seq_lookup.get(rid, 10**12), rid))[:5]
+            out.append(
+                SchemaGapProposal(
+                    signature=sig,
+                    gap_kind=m["gap_kind"],
+                    target=m["target"],
+                    occurrences=occ,
+                    sample_record_ids=ordered_sids,
+                    sample_values=merged_svals[sig][:10],
+                    proposed_tql=m["proposed_tql"],
+                    is_relaxing_or_additive=m["is_relaxing_or_additive"],
+                )
+            )
+        return sorted(out, key=lambda p: (-p.occurrences, p.signature))
 
     def top_blocking_dependencies(self, limit: int = 20) -> list[tuple[str, int]]:
-        return sorted(self._blocking_counter.items(), key=lambda x: (-x[1], x[0]))[: max(0, int(limit))]
+        totals: Counter[str] = Counter()
+        for bmap in self._shard_blocking.values():
+            for dep, cnt in bmap.items():
+                totals[dep] += int(cnt)
+        return sorted(totals.items(), key=lambda x: (-x[1], x[0]))[: max(0, int(limit))]
 
     def close(self) -> None:
         for pool in self._pools:

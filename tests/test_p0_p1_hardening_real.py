@@ -1002,3 +1002,70 @@ def test_readonly_retain_records_false_matches_full_report_and_exit_code(tmp_pat
         for item in d_with_exp["resolution_playbook"]
     ]
     assert pb_no_exp == pb_with_exp
+
+
+@pytest.mark.parametrize("workers", [1, 4, 8])
+def test_finding1_parallel_proposal_occurrences_and_samples_match_single_worker(tmp_path: Path, workers: int) -> None:
+    from typedb_graph_validator.parallel import _shard_for_key
+
+    # D1..D6 span 4 distinct shards for w=4 and 6 distinct shards for w=8 (>= 3 shards!)
+    drug_keys = [f"D{i}" for i in range(1, 7)]
+    assert len({_shard_for_key(k, 4) for k in drug_keys}) >= 3
+    assert len({_shard_for_key(k, 8) for k in drug_keys}) >= 3
+
+    recs = [
+        {"id": f"d_{i}", "kind": "entity", "type": "drug", "attrs": {"entity_id": f"D{i}", "label": f"Drug {i}"}}
+        for i in range(1, 7)
+    ]
+    recs.append({"id": "c_1", "kind": "entity", "type": "condition", "attrs": {"entity_id": "C1", "label": "Cond 1"}})
+    # 6 treats relations with unknown enum value "neonatal" spread across >= 3 shards via anchor role 'agent' (D1..D6)
+    for i in range(1, 7):
+        recs.append(
+            {
+                "id": f"neo_{i}",
+                "kind": "relation",
+                "type": "treats",
+                "attrs": {"edge_id": f"NEO_{i}", "population": "neonatal", "evidence_grade": "low"},
+                "roles": {"agent": f"D{i}", "target": "C1"},
+            }
+        )
+    # 6 treats relations blocked on the SAME missing condition "COND_MISSING_99" spread across >= 3 shards via 'agent'
+    for i in range(1, 7):
+        recs.append(
+            {
+                "id": f"blk_{i}",
+                "kind": "relation",
+                "type": "treats",
+                "attrs": {"edge_id": f"BLK_{i}", "population": "adult", "evidence_grade": "high"},
+                "roles": {"agent": f"D{i}", "target": "COND_MISSING_99"},
+            }
+        )
+
+    stream = tmp_path / f"f1_w{workers}.jsonl"
+    stream.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+    out_j = tmp_path / f"f1_w{workers}.json"
+
+    rc = tgv_main(
+        [
+            "--policy-bundle",
+            str(BIO_BUNDLE_PATH),
+            "--ingest-jsonl",
+            str(stream),
+            "--workers",
+            str(workers),
+            "--read-only",
+            "--format",
+            "json",
+            "--json-output",
+            str(out_j),
+            "--quiet",
+        ]
+    )
+    assert rc == 0
+    rep = json.loads(out_j.read_text(encoding="utf-8"))
+    props = [p for p in rep["schema_gap_proposals"] if p["gap_kind"] == "missing_enum_value"]
+    assert len(props) == 1
+    assert props[0]["occurrences"] == 6
+    assert props[0]["sample_record_ids"] == ["neo_1", "neo_2", "neo_3", "neo_4", "neo_5"]
+    blockers = {b["dep_key"]: b["blocked_records"] for b in rep["top_blocking_dependencies"]}
+    assert blockers["COND_MISSING_99"] == 6
