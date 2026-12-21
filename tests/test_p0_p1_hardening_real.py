@@ -1069,3 +1069,114 @@ def test_finding1_parallel_proposal_occurrences_and_samples_match_single_worker(
     assert props[0]["sample_record_ids"] == ["neo_1", "neo_2", "neo_3", "neo_4", "neo_5"]
     blockers = {b["dep_key"]: b["blocked_records"] for b in rep["top_blocking_dependencies"]}
     assert blockers["COND_MISSING_99"] == 6
+
+
+@pytest.mark.parametrize("workers", [1, 4, 8])
+def test_finding2_tgv_enforces_inherited_cardinality_intersection(tmp_path: Path, workers: int) -> None:
+    bundle = PolicyBundle.from_dict(
+        {
+            "bundle_version": "1.0",
+            "schema_hash": "f2_test_hash",
+            "types": {
+                "id": {"kind": "attribute", "abstract": False, "sub": None, "ancestors": ["id"], "value_type": "string"},
+                "tag": {"kind": "attribute", "abstract": False, "sub": None, "ancestors": ["tag"], "value_type": "string"},
+                "opt": {"kind": "attribute", "abstract": False, "sub": None, "ancestors": ["opt"], "value_type": "string"},
+                "base_e": {"kind": "entity", "abstract": False, "sub": None, "ancestors": ["base_e"], "plays": ["link:end"]},
+                "wide_e": {"kind": "entity", "abstract": False, "sub": "base_e", "ancestors": ["wide_e", "base_e"], "plays": ["link:end"]},
+                "narrow_e": {"kind": "entity", "abstract": False, "sub": "base_e", "ancestors": ["narrow_e", "base_e"], "plays": ["link:end"]},
+                "link": {"kind": "relation", "abstract": False, "sub": None, "ancestors": ["link"]},
+                "wide_link": {"kind": "relation", "abstract": False, "sub": "link", "ancestors": ["wide_link", "link"]},
+            },
+            "effective_owns": {
+                "base_e": {
+                    "id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"},
+                    "tag": {"card": "1..1", "min_card": 1, "max_card": 1, "key": False, "unique": False, "value_type": "string"},
+                    "opt": {"card": "0..", "min_card": 0, "max_card": None, "key": False, "unique": False, "value_type": "string"},
+                },
+                # Subtype attempts to widen tag 1..1 -> 0.. (MUST intersect to 1..1!)
+                "wide_e": {
+                    "id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"},
+                    "tag": {"card": "0..", "min_card": 0, "max_card": None, "key": False, "unique": False, "value_type": "string"},
+                    "opt": {"card": "0..", "min_card": 0, "max_card": None, "key": False, "unique": False, "value_type": "string"},
+                },
+                # Subtype validly narrows opt 0.. -> 1..1
+                "narrow_e": {
+                    "id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"},
+                    "tag": {"card": "1..1", "min_card": 1, "max_card": 1, "key": False, "unique": False, "value_type": "string"},
+                    "opt": {"card": "1..1", "min_card": 1, "max_card": 1, "key": False, "unique": False, "value_type": "string"},
+                },
+                "link": {"id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"}},
+                "wide_link": {"id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"}},
+            },
+            "effective_roles": {
+                "link": {
+                    "end": {"declaring_rel": "link", "overrides": None, "min_card": 1, "max_card": 1, "allowed_players": ["base_e", "wide_e", "narrow_e"]},
+                },
+                # Subtype attempts to widen end 1..1 -> 0.. (MUST intersect to 1..1!)
+                "wide_link": {
+                    "end": {"declaring_rel": "link", "overrides": None, "min_card": 0, "max_card": None, "allowed_players": ["base_e", "wide_e", "narrow_e"]},
+                },
+            },
+            "role_ancestors": {"link": {"end": ["end"]}, "wide_link": {"end": ["end"]}},
+            "key_attrs": {"base_e": ["id"], "wide_e": ["id"], "narrow_e": ["id"], "link": ["id"], "wide_link": ["id"]},
+            # Subtype attempts to widen plays 0..1 -> 0..5 (MUST intersect to 0..1!)
+            "effective_plays_max_cards": {
+                "base_e": {"link:end": 1, "wide_link:end": 1},
+                "wide_e": {"link:end": 5, "wide_link:end": 5},
+                "narrow_e": {"link:end": 1, "wide_link:end": 1},
+            },
+        }
+    )
+    bp = tmp_path / f"f2_b_w{workers}.json"
+    bp.write_text(json.dumps(bundle.to_dict()), encoding="utf-8")
+
+    def _run(tag: str, recs: list[dict]) -> tuple[int, dict]:
+        sp = tmp_path / f"f2_{tag}_w{workers}.jsonl"
+        op = tmp_path / f"f2_{tag}_w{workers}.json"
+        sp.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+        rc = tgv_main(["--policy-bundle", str(bp), "--ingest-jsonl", str(sp), "--workers", str(workers), "--read-only", "--format", "json", "--json-output", str(op), "--quiet"])
+        return rc, json.loads(op.read_text(encoding="utf-8"))
+
+    # 1. wide_e with 0 tags -> REJECT missing_mandatory_attribute
+    rc1, r1 = _run("w0", [{"id": "w0", "kind": "entity", "type": "wide_e", "attrs": {"id": "W0"}}])
+    assert rc1 == 1 and r1["counts"]["rejected"] == 1
+    assert any(it["code"] == "missing_mandatory_attribute" for it in r1["resolution_playbook"])
+
+    # 2. wide_e with 2 tags -> SCHEMA_CHANGE_CANDIDATE card_upper_exceeded
+    rc2, r2 = _run("w2", [{"id": "w2", "kind": "entity", "type": "wide_e", "attrs": {"id": "W2", "tag": ["a", "b"]}}])
+    assert rc2 == 0 and r2["counts"]["schema_change_candidates"] == 1
+    assert any(it["code"] == "card_upper_exceeded" for it in r2["resolution_playbook"])
+
+    # 3. narrow_e with 0 opt -> REJECT missing_mandatory_attribute
+    rc3, r3 = _run("n0", [{"id": "n0", "kind": "entity", "type": "narrow_e", "attrs": {"id": "N0", "tag": "t"}}])
+    assert rc3 == 1 and r3["counts"]["rejected"] == 1
+    assert any(it["code"] == "missing_mandatory_attribute" for it in r3["resolution_playbook"])
+
+    # 4. wide_link with 0 ends -> REJECT missing_mandatory_role
+    rc4, r4 = _run("l0", [{"id": "l0", "kind": "relation", "type": "wide_link", "attrs": {"id": "L0"}, "roles": {}}])
+    assert rc4 == 1 and r4["counts"]["rejected"] == 1
+    assert any(it["code"] == "missing_mandatory_role" for it in r4["resolution_playbook"])
+
+    # 5. wide_link with 2 ends -> SCHEMA_CHANGE_CANDIDATE role_card_upper_exceeded
+    rc5, r5 = _run(
+        "l2",
+        [
+            {"id": "e1", "kind": "entity", "type": "base_e", "attrs": {"id": "E1", "tag": "t"}},
+            {"id": "e2", "kind": "entity", "type": "base_e", "attrs": {"id": "E2", "tag": "t"}},
+            {"id": "l2", "kind": "relation", "type": "wide_link", "attrs": {"id": "L2"}, "roles": {"end": ["E1", "E2"]}},
+        ],
+    )
+    assert rc5 == 0 and r5["counts"]["schema_change_candidates"] == 1
+    assert any(p["signature"] == "role_card_upper_exceeded:wide_link:end" for p in r5["schema_gap_proposals"])
+
+    # 6. wide_e playing link:end twice -> 2nd relation is SCHEMA_CHANGE_CANDIDATE plays_card_upper_exceeded
+    rc6, r6 = _run(
+        "p2",
+        [
+            {"id": "wp", "kind": "entity", "type": "wide_e", "attrs": {"id": "WP", "tag": "t"}},
+            {"id": "lp1", "kind": "relation", "type": "link", "attrs": {"id": "LP1"}, "roles": {"end": "WP"}},
+            {"id": "lp2", "kind": "relation", "type": "link", "attrs": {"id": "LP2"}, "roles": {"end": "WP"}},
+        ],
+    )
+    assert rc6 == 0 and r6["counts"]["schema_change_candidates"] == 1
+    assert any(it["code"] == "plays_card_upper_exceeded" for it in r6["resolution_playbook"])

@@ -36,6 +36,93 @@ class PolicyBundle:
     owl_import_guards_unresolved: list[str] = field(default_factory=list)
     bundle_warnings: list[str] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        self._intersect_inherited_cardinalities()
+
+    def _intersect_inherited_cardinalities(self) -> None:
+        """Enforce TypeDB 3.14 inherited ``@card`` intersection across ``owns``, ``relates``, and ``plays``.
+
+        TypeDB 3.14 disables commit-time narrowing checks, so a subtype may declare a wider
+        ``@card`` at schema commit time, but at data commit time TypeDB checks all inherited
+        and subtype constraints simultaneously (``min = max(lo_i)``, ``max = min(hi_i)``).
+        """
+        # 1. owns: intersect (min_card, max_card) across all ancestors in types[t]['ancestors']
+        for tname, owns_map in self.effective_owns.items():
+            ancs = (self.types.get(tname) or {}).get("ancestors") or [tname]
+            for attr, meta in owns_map.items():
+                lo = int(meta.get("min_card", 0))
+                hi = int(meta["max_card"]) if meta.get("max_card") is not None else None
+                for anc in ancs:
+                    if anc == tname:
+                        continue
+                    ameta = (self.effective_owns.get(anc) or {}).get(attr)
+                    if not ameta:
+                        continue
+                    alo = int(ameta.get("min_card", 0))
+                    ahi = int(ameta["max_card"]) if ameta.get("max_card") is not None else None
+                    lo = max(lo, alo)
+                    if ahi is not None:
+                        hi = ahi if hi is None else min(hi, ahi)
+                if meta.get("key"):
+                    lo = max(lo, 1)
+                    hi = 1 if hi is None else min(hi, 1)
+                meta["min_card"] = lo
+                meta["max_card"] = hi
+                meta["card"] = f"{lo}..{'' if hi is None else hi}"
+
+        # 2. relates: intersect unshared ancestor bounds (and always cap max_card across siblings)
+        for rel_name, rmap in self.effective_roles.items():
+            ancs = (self.types.get(rel_name) or {}).get("ancestors") or [rel_name]
+            r_anc_map = self.role_ancestors.get(rel_name) or {}
+            anc_role_share: dict[tuple[str, str], int] = {}
+            role_anc_refs: dict[str, list[tuple[str, str]]] = {}
+            for role in rmap:
+                ar_list = r_anc_map.get(role) or [role]
+                refs: list[tuple[str, str]] = []
+                for anc in ancs:
+                    if anc == rel_name:
+                        continue
+                    anc_rmap = self.effective_roles.get(anc) or {}
+                    for ar in ar_list:
+                        if ar in anc_rmap:
+                            refs.append((anc, ar))
+                            anc_role_share[(anc, ar)] = anc_role_share.get((anc, ar), 0) + 1
+                            break
+                role_anc_refs[role] = refs
+            for role, rmeta in rmap.items():
+                lo = int(rmeta.get("min_card", 0))
+                hi = int(rmeta["max_card"]) if rmeta.get("max_card") is not None else None
+                for anc, ar in role_anc_refs[role]:
+                    ameta = self.effective_roles[anc][ar]
+                    alo = int(ameta.get("min_card", 0))
+                    ahi = int(ameta["max_card"]) if ameta.get("max_card") is not None else None
+                    if anc_role_share.get((anc, ar), 0) <= 1:
+                        lo = max(lo, alo)
+                    if ahi is not None:
+                        hi = ahi if hi is None else min(hi, ahi)
+                rmeta["min_card"] = lo
+                rmeta["max_card"] = hi
+
+        # 3. plays upper bounds: intersect min(hi) across player ancestors & relation:role ancestors
+        for ptype in list(self.effective_plays_max_cards.keys()):
+            ancs = (self.types.get(ptype) or {}).get("ancestors") or [ptype]
+            cur_map = self.effective_plays_max_cards[ptype]
+            for rr in list(cur_map.keys()):
+                if ":" not in rr:
+                    continue
+                rel_name, role_name = rr.split(":", 1)
+                rel_ancs = (self.types.get(rel_name) or {}).get("ancestors") or [rel_name]
+                ar_list = (self.role_ancestors.get(rel_name) or {}).get(role_name) or [role_name]
+                best_hi = int(cur_map[rr])
+                for pa in ancs:
+                    pmap = self.effective_plays_max_cards.get(pa) or {}
+                    for ra in rel_ancs:
+                        for ro in ar_list:
+                            key = f"{ra}:{ro}"
+                            if key in pmap:
+                                best_hi = min(best_hi, int(pmap[key]))
+                cur_map[rr] = best_hi
+
     @property
     def has_cross_edge_asp_rules(self) -> bool:
         """True if Tier 2 Multi-Shot Clingo solving is required for any configured RBox rule."""
