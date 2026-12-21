@@ -278,6 +278,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     agg.deferred_count = 0
                 else:
                     agg.deferred_count = pgate.remaining_deferred_count()
+                min_plays_rej = pgate.check_plays_lower_bounds()
+                if min_plays_rej:
+                    agg.accepted_count = max(0, (agg.accepted_count or 0) - len(min_plays_rej))
+                    agg.rejected_count = (agg.rejected_count or 0) + len(min_plays_rej)
+                    for tr in min_plays_rej:
+                        issue_stats.add_rejected(tr)
                 elapsed_ms = (_time.perf_counter() - t_start) * 1000.0
                 props = pgate.list_schema_gap_proposals(min_occurrences=args.min_gap_occurrences)
                 top_deps = pgate.top_blocking_dependencies(limit=20)

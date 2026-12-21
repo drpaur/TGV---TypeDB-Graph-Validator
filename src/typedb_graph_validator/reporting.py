@@ -35,6 +35,7 @@ _REJECT_ACTION_MAP: dict[str, str] = {
     "dag_cycle_violation": "Break the cycle in the source data (inspect the reported node path) before re-ingesting the edge.",
     "unique_value_collision": "Deduplicate or merge the conflicting entity/relation records sharing the `@unique` attribute value.",
     "plays_card_upper_exceeded": "Remove duplicate role participation for this player, or widen the `plays ... @card(..)` upper bound in the schema (re-validate with TSV).",
+    "plays_card_lower_not_met": "Ingest the required relation(s) so this player satisfies its mandatory `plays ... @card(lo..)` lower bound before committing.",
     "unresolved_dependency_at_flush": "Ingest the missing referenced entity/relation keys first and re-run TGV, or remove dangling references from the source feed.",
     "tbox_existential_inversion": "Do not materialize `owl:inverseOf` on TBox existential restrictions (`A subClassOf some R B`). Emit a UI-navigation edge or assert the inverse axiom explicitly in the source ontology.",
     "owl_punning_violation": "Keep punned OWL 2 IRIs (`owl:Class` + `owl:NamedIndividual`) segregated from instance-only symmetric/inverse relations and tag their `ontological_kind` accurately.",

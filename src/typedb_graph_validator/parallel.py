@@ -35,6 +35,8 @@ _WORKER_STORE: Any = None
 _WORKER_SHARD_ID: int = -1
 _WORKER_ACYCLIC_TYPES: frozenset[str] = frozenset()
 _WORKER_PLAYABLE_TYPES: frozenset[str] = frozenset()
+_WORKER_PLAYS_GUARDED_RELS: frozenset[str] = frozenset()
+_WORKER_PLAYS_MIN_TYPES: frozenset[str] = frozenset()
 _WORKER_SAMPLE_SEQS: dict[str, int] = {}
 
 
@@ -111,17 +113,23 @@ def _init_worker(
     playable_types: set[str],
     seed_db_path: str | None = None,
     retain_records: bool = True,
+    plays_guarded_rels: set[str] | None = None,
+    plays_min_types: set[str] | None = None,
 ) -> None:
     """Initialize a persistent worker process bound 1-to-1 to shard ``sid``."""
-    global _WORKER_GATE, _WORKER_STORE, _WORKER_SHARD_ID, _WORKER_ACYCLIC_TYPES, _WORKER_PLAYABLE_TYPES, _WORKER_SAMPLE_SEQS
+    global _WORKER_GATE, _WORKER_STORE, _WORKER_SHARD_ID, _WORKER_ACYCLIC_TYPES, _WORKER_PLAYABLE_TYPES, _WORKER_PLAYS_GUARDED_RELS, _WORKER_PLAYS_MIN_TYPES, _WORKER_SAMPLE_SEQS
     _WORKER_SHARD_ID = int(sid)
     _WORKER_ACYCLIC_TYPES = frozenset(acyclic_rel_types)
     _WORKER_PLAYABLE_TYPES = frozenset(playable_types)
+    _WORKER_PLAYS_GUARDED_RELS = frozenset(plays_guarded_rels or ())
+    _WORKER_PLAYS_MIN_TYPES = frozenset(plays_min_types or ())
     _WORKER_SAMPLE_SEQS = {}
     bundle = PolicyBundle.from_dict(bundle_dict)
-    # Disable per-shard DAG cycle enforcement: coordinator enforces global cross-shard DAG
+    # Disable per-shard DAG cycle and plays bounds: coordinator enforces globally across all shards
     bundle.rbox_rules = dict(bundle.rbox_rules)
     bundle.rbox_rules["acyclic_relations"] = []
+    bundle.effective_plays_max_cards = {}
+    bundle.effective_plays_min_cards = {}
     shard_existed = False
     if shard_db_base is not None:
         shard_path = Path(shard_db_base) / f"shard_{_WORKER_SHARD_ID}.sqlite"
@@ -177,6 +185,16 @@ def _format_worker_verdict(
         ]
         replayed_list = []
 
+    plays_acc = [
+        (seq_by_id.get(t.record.record_id, 10**9), t.to_dict())
+        for t in verdict.accepted
+        if t.record.kind == "relation" and t.record.type_name in _WORKER_PLAYS_GUARDED_RELS
+    ]
+    plays_min_acc = [
+        t.record.to_dict()
+        for t in verdict.accepted
+        if t.record.type_name in _WORKER_PLAYS_MIN_TYPES
+    ]
     for t in verdict.schema_candidates:
         rid = t.record.record_id
         sidx = seq_by_id.get(rid)
@@ -219,6 +237,8 @@ def _format_worker_verdict(
             "proposal_sample_seqs": sample_seqs,
             "top_blocking": _WORKER_GATE.top_blocking_dependencies(limit=200),
             "accepted_keys": acc_keys,
+            "plays_accepted": plays_acc,
+            "plays_min_accepted": plays_min_acc,
             "mus_errors": list(verdict.stats.get("mus_errors") or []),
         }
 
@@ -242,6 +262,8 @@ def _format_worker_verdict(
         "proposal_sample_seqs": sample_seqs,
         "top_blocking": _WORKER_GATE.top_blocking_dependencies(limit=200),
         "accepted_keys": acc_keys,
+        "plays_accepted": plays_acc,
+        "plays_min_accepted": plays_min_acc,
         "mus_errors": list(verdict.stats.get("mus_errors") or []),
     }
 
@@ -407,6 +429,23 @@ class PartitionedDeltaGate:
             if info.get("kind") == "entity" or bool(info.get("plays"))
         }
         playable_types.update(bundle.effective_plays_max_cards.keys())
+        playable_types.update(bundle.effective_plays_min_cards.keys())
+        self._plays_max_by_type: dict[str, dict[str, int]] = bundle.effective_plays_max_cards
+        self._plays_min_by_type: dict[str, dict[str, int]] = bundle.effective_plays_min_cards
+        self._plays_tracked_by_type: dict[str, set[str]] = {}
+        plays_guarded_rels: set[str] = set()
+        for pt, rrmap in self._plays_max_by_type.items():
+            self._plays_tracked_by_type.setdefault(pt, set()).update(rrmap.keys())
+            for rr in rrmap:
+                if ":" in rr:
+                    plays_guarded_rels.add(rr.split(":", 1)[0])
+        for pt, rrmap in self._plays_min_by_type.items():
+            self._plays_tracked_by_type.setdefault(pt, set()).update(rrmap.keys())
+            for rr in rrmap:
+                if ":" in rr:
+                    plays_guarded_rels.add(rr.split(":", 1)[0])
+        plays_min_types: set[str] = set(self._plays_min_by_type.keys())
+        self._accepted_min_plays_players: dict[str, DeltaRecord] = {}
         # Also include any relation type that can appear as a role player in effective_roles
         for rmap in bundle.effective_roles.values():
             for rmeta in rmap.values():
@@ -434,6 +473,8 @@ class PartitionedDeltaGate:
                     playable_types,
                     seed_str,
                     self._retain_records,
+                    plays_guarded_rels,
+                    plays_min_types,
                 ),
             )
             for sid in range(self.workers)
@@ -456,6 +497,198 @@ class PartitionedDeltaGate:
             for rid, seq_v in s_seqs.items():
                 cur.setdefault(str(rid), int(seq_v))
         self._shard_blocking[sid] = {str(dep): int(cnt) for dep, cnt in res["top_blocking"]}
+        for rd in res.get("plays_min_accepted") or ():
+            rec = DeltaRecord.from_dict(rd)
+            self._accepted_min_plays_players.setdefault(rec.key_value or rec.record_id, rec)
+
+    def _enforce_coord_plays_upper_bounds(
+        self,
+        plays_cands_seq: list[tuple[int, TriagedRecord]],
+        *,
+        verdict: GateVerdict,
+        return_accepted: bool,
+        compact: bool,
+        rej_summaries: list[tuple[Any, ...]] | None,
+    ) -> tuple[set[str], list[TriagedRecord]]:
+        """Enforce global cross-shard ``plays @card(..hi)`` upper bounds in deterministic input order."""
+        if not plays_cands_seq or not self._plays_max_by_type:
+            return set(), [tr for _s, tr in sorted(plays_cands_seq, key=lambda pair: (pair[0], pair[1].record.record_id))]
+        ordered = [tr for _s, tr in sorted(plays_cands_seq, key=lambda pair: (pair[0], pair[1].record.record_id))]
+        missing_pkeys: set[str] = set()
+        for tr in ordered:
+            rec = tr.record
+            for pkeys in rec.roles.values():
+                for pk in pkeys:
+                    if pk not in rec.player_types and pk not in self._known_keys:
+                        missing_pkeys.add(pk)
+        store_pkeys = self._coord_store.has_known_keys(missing_pkeys) if missing_pkeys else {}
+        pairs_to_fetch: list[tuple[str, str]] = []
+        for tr in ordered:
+            rec = tr.record
+            for role, pkeys in rec.roles.items():
+                rr = f"{rec.type_name}:{role}"
+                for pk in pkeys:
+                    ptype = rec.player_types.get(pk) or self._known_keys.get(pk) or store_pkeys.get(pk)
+                    if ptype and rr in self._plays_max_by_type.get(ptype, {}):
+                        pairs_to_fetch.append((pk, rr))
+        if not pairs_to_fetch:
+            return set(), ordered
+        persisted = self._coord_store.get_plays_counts(pairs_to_fetch)
+        batch_counts: dict[tuple[str, str], int] = defaultdict(int)
+        gap_card_flag = bool(self.bundle.schema_gap_policy.get("classify_card_upper_as_gap", True))
+        bad_ids: set[str] = set()
+        survivors: list[TriagedRecord] = []
+        for tr in ordered:
+            rec = tr.record
+            hit_info: tuple[str, str, str, int, int] | None = None
+            rec_incs: list[tuple[str, str]] = []
+            for role, pkeys in rec.roles.items():
+                rr = f"{rec.type_name}:{role}"
+                for pk in pkeys:
+                    ptype = rec.player_types.get(pk) or self._known_keys.get(pk) or store_pkeys.get(pk)
+                    if not ptype:
+                        continue
+                    max_hi = self._plays_max_by_type.get(ptype, {}).get(rr)
+                    if max_hi is None:
+                        continue
+                    cur_total = persisted.get((pk, rr), 0) + batch_counts[(pk, rr)]
+                    if cur_total + 1 > max_hi:
+                        hit_info = (pk, ptype, role, cur_total + 1, max_hi)
+                        break
+                    rec_incs.append((pk, rr))
+                if hit_info is not None:
+                    break
+            if hit_info is not None:
+                pk, ptype, role, found_cnt, max_hi = hit_info
+                bad_ids.add(rec.record_id)
+                self._accepted_min_plays_players.pop(rec.key_value or rec.record_id, None)
+                p_kind = (self.bundle.types.get(ptype) or {}).get("kind", "entity")
+                msg = (
+                    f"Player '{pk}' ({ptype}) would play '{rec.type_name}:{role}' "
+                    f"{found_cnt} time(s), exceeding plays @card(..{max_hi})."
+                )
+                if not return_accepted:
+                    verdict.accepted_count = max(0, (verdict.accepted_count or 0) - 1)
+                if gap_card_flag:
+                    sig = f"plays_card_upper_exceeded:{ptype}:{rec.type_name}:{role}"
+                    val_s = f"{pk} ({found_cnt}>{max_hi})"
+                    prop = SchemaGapProposal(
+                        signature=sig,
+                        gap_kind="plays_card_upper_exceeded",
+                        target=f"{ptype} plays {rec.type_name}:{role}",
+                        occurrences=1,
+                        sample_record_ids=[rec.record_id],
+                        sample_values=[val_s],
+                        proposed_tql=f"redefine\n  {p_kind} {ptype} plays {rec.type_name}:{role} @card(0..);",
+                        is_relaxing_or_additive=True,
+                    )
+                    if sig not in self._coord_proposals:
+                        self._coord_proposals[sig] = prop
+                    else:
+                        ex = self._coord_proposals[sig]
+                        ex.occurrences += 1
+                        if len(ex.sample_record_ids) < 5 and rec.record_id not in ex.sample_record_ids:
+                            ex.sample_record_ids.append(rec.record_id)
+                        if len(ex.sample_values) < 10 and val_s not in ex.sample_values:
+                            ex.sample_values.append(val_s)
+                    sc = TriagedRecord(
+                        record=rec,
+                        disposition=TriageDisposition.SCHEMA_CHANGE_CANDIDATE,
+                        reason_code="plays_card_upper_exceeded",
+                        detail=msg,
+                        schema_gap_signature=sig,
+                        replayed_count=tr.replayed_count,
+                    )
+                    if return_accepted:
+                        verdict.schema_candidates.append(sc)
+                    elif compact:
+                        verdict.schema_candidates_count = (verdict.schema_candidates_count or 0) + 1
+                    else:
+                        verdict.schema_candidates.append(sc)
+                    self._coord_store.record_schema_gap(sc, prop)
+                else:
+                    rej = TriagedRecord(
+                        record=rec,
+                        disposition=TriageDisposition.REJECT,
+                        reason_code="plays_card_upper_exceeded",
+                        detail=msg,
+                        replayed_count=tr.replayed_count,
+                    )
+                    if return_accepted:
+                        verdict.rejected.append(rej)
+                    elif compact and rej_summaries is not None:
+                        verdict.rejected_count = (verdict.rejected_count or 0) + 1
+                        rej_summaries.append(("plays_card_upper_exceeded", rec.record_id, msg, []))
+                    else:
+                        verdict.rejected.append(rej)
+                    if self.track_exports:
+                        self._all_rejected.append(rej)
+                    self._coord_store.record_rejected(rej)
+            else:
+                for pair in rec_incs:
+                    batch_counts[pair] += 1
+                survivors.append(tr)
+        return bad_ids, survivors
+
+    def _increment_coord_plays_counts(self, surviving_plays: list[TriagedRecord], cyclic_ids: dict[str, Any]) -> None:
+        if not surviving_plays or not self._plays_tracked_by_type:
+            return
+        missing_pkeys: set[str] = set()
+        for tr in surviving_plays:
+            if tr.record.record_id in cyclic_ids:
+                continue
+            for pkeys in tr.record.roles.values():
+                for pk in pkeys:
+                    if pk not in tr.record.player_types and pk not in self._known_keys:
+                        missing_pkeys.add(pk)
+        store_pkeys = self._coord_store.has_known_keys(missing_pkeys) if missing_pkeys else {}
+        inc: dict[tuple[str, str], int] = defaultdict(int)
+        for tr in surviving_plays:
+            rec = tr.record
+            if rec.record_id in cyclic_ids:
+                continue
+            for role, pkeys in rec.roles.items():
+                rr = f"{rec.type_name}:{role}"
+                for pk in pkeys:
+                    ptype = rec.player_types.get(pk) or self._known_keys.get(pk) or store_pkeys.get(pk)
+                    if ptype and rr in self._plays_tracked_by_type.get(ptype, ()):
+                        inc[(pk, rr)] += 1
+        if inc:
+            self._coord_store.increment_plays_counts((pk, rr, cnt) for (pk, rr), cnt in inc.items())
+
+    def check_plays_lower_bounds(self) -> list[TriagedRecord]:
+        """Reject accepted players across all shards that violate mandatory ``plays @card(lo..)`` bounds."""
+        if not self._plays_min_by_type or not self._accepted_min_plays_players:
+            return []
+        pairs: list[tuple[str, str]] = []
+        for pk, rec in self._accepted_min_plays_players.items():
+            for rr in self._plays_min_by_type.get(rec.type_name, {}):
+                pairs.append((pk, rr))
+        if not pairs:
+            return []
+        counts = self._coord_store.get_plays_counts(pairs)
+        rejected: list[TriagedRecord] = []
+        for pk, rec in list(self._accepted_min_plays_players.items()):
+            for rr, min_lo in sorted(self._plays_min_by_type.get(rec.type_name, {}).items()):
+                got = counts.get((pk, rr), 0)
+                if got < int(min_lo):
+                    tr = TriagedRecord(
+                        record=rec,
+                        disposition=TriageDisposition.REJECT,
+                        reason_code="plays_card_lower_not_met",
+                        detail=(
+                            f"Player '{pk}' ({rec.type_name}) plays '{rr}' {got} time(s), "
+                            f"below mandatory plays @card({min_lo}..)."
+                        ),
+                        replayed_count=int(rec.metadata.get("_replayed_count", 0)),
+                    )
+                    self._coord_store.record_rejected(tr)
+                    if self.track_exports:
+                        self._all_rejected.append(tr)
+                    rejected.append(tr)
+                    del self._accepted_min_plays_players[pk]
+                    break
+        return rejected
 
     def _fill_key_value(self, rec: DeltaRecord) -> None:
         if rec.key_value:
@@ -475,6 +708,7 @@ class PartitionedDeltaGate:
         verdict: GateVerdict,
         rel_accepted_candidates: list[TriagedRecord],
         rel_dag_candidates: list[tuple[int, TriagedRecord]],
+        rel_plays_candidates: list[tuple[int, TriagedRecord]],
         rej_summaries: list[tuple[Any, ...]] | None,
         q_summaries: list[tuple[Any, ...]] | None,
         mus_errors: list[str],
@@ -534,6 +768,8 @@ class PartitionedDeltaGate:
                     verdict.replayed_count = (verdict.replayed_count or 0) + int(res["replayed_count"])
                 for sidx, d in res["dag_accepted"]:
                     rel_dag_candidates.append((seq_cur + int(sidx), _reconstruct_triaged(d)))
+                for sidx, d in res.get("plays_accepted") or ():
+                    rel_plays_candidates.append((seq_cur + int(sidx), _reconstruct_triaged(d)))
                 seq_cur += 10000
                 if compact and rej_summaries is not None and q_summaries is not None:
                     verdict.quarantined_count = (verdict.quarantined_count or 0) + int(res["quarantined_count"])
@@ -643,6 +879,7 @@ class PartitionedDeltaGate:
         # Stage 2: Partition relations across persistent workers (sending only new delta keys!)
         rel_accepted_candidates: list[TriagedRecord] = []
         rel_dag_candidates_seq: list[tuple[int, TriagedRecord]] = []
+        rel_plays_candidates_seq: list[tuple[int, TriagedRecord]] = []
         if relations:
             rel_shards: dict[int, list[dict[str, Any]]] = defaultdict(list)
             rel_seqs: dict[int, list[int]] = defaultdict(list)
@@ -672,6 +909,8 @@ class PartitionedDeltaGate:
                     verdict.replayed_count = (verdict.replayed_count or 0) + int(res["replayed_count"])
                 for sidx, d in res["dag_accepted"]:
                     rel_dag_candidates_seq.append((int(sidx), _reconstruct_triaged(d)))
+                for sidx, d in res.get("plays_accepted") or ():
+                    rel_plays_candidates_seq.append((int(sidx), _reconstruct_triaged(d)))
                 d_items = [_reconstruct_triaged(d) for d in res["deferred"]]
                 q_items = [_reconstruct_triaged(d) for d in res["quarantined"]]
                 r_items = [_reconstruct_triaged(d) for d in res["rejected"]]
@@ -693,11 +932,24 @@ class PartitionedDeltaGate:
             verdict=verdict,
             rel_accepted_candidates=rel_accepted_candidates,
             rel_dag_candidates=rel_dag_candidates_seq,
+            rel_plays_candidates=rel_plays_candidates_seq,
             rej_summaries=None,
             q_summaries=None,
             mus_errors=mus_errors,
             next_seq_base=self._global_seq,
         )
+
+        # Coordinator-level GLOBAL plays @card(..hi) upper bound check (before DAG!)
+        plays_bad_ids, surviving_plays = self._enforce_coord_plays_upper_bounds(
+            rel_plays_candidates_seq,
+            verdict=verdict,
+            return_accepted=return_accepted,
+            compact=False,
+            rej_summaries=None,
+        )
+        if plays_bad_ids:
+            rel_dag_candidates_seq = [(s, tr) for s, tr in rel_dag_candidates_seq if tr.record.record_id not in plays_bad_ids]
+            rel_accepted_candidates = [tr for tr in rel_accepted_candidates if tr.record.record_id not in plays_bad_ids]
 
         # Deterministic input-order sorting before global DAG cycle check (Point 8)
         rel_dag_candidates_seq.sort(key=lambda pair: (pair[0], pair[1].record.record_id))
@@ -778,6 +1030,7 @@ class PartitionedDeltaGate:
                                 new_dag_edges.append((rk, u, v))
         if new_dag_edges:
             self._coord_store.record_dag_edges(new_dag_edges)
+        self._increment_coord_plays_counts(surviving_plays, cyclic_ids)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         verdict.stats = {
@@ -899,6 +1152,7 @@ class PartitionedDeltaGate:
                 self._record_shard_snapshots(res)
 
         rel_dag_candidates_seq: list[tuple[int, TriagedRecord]] = []
+        rel_plays_candidates_seq: list[tuple[int, TriagedRecord]] = []
         rel_accepted_candidates: list[TriagedRecord] = []
         if rel_shards:
             for res in self._broadcast_raw_lines(
@@ -924,6 +1178,8 @@ class PartitionedDeltaGate:
                     verdict.replayed_count = (verdict.replayed_count or 0) + int(res["replayed_count"])
                 for sidx, d in res["dag_accepted"]:
                     rel_dag_candidates_seq.append((int(sidx), _reconstruct_triaged(d)))
+                for sidx, d in res.get("plays_accepted") or ():
+                    rel_plays_candidates_seq.append((int(sidx), _reconstruct_triaged(d)))
                 if compact:
                     verdict.deferred_count = (verdict.deferred_count or 0) + int(res["deferred_count"])
                     verdict.quarantined_count = (verdict.quarantined_count or 0) + int(res["quarantined_count"])
@@ -953,11 +1209,24 @@ class PartitionedDeltaGate:
             verdict=verdict,
             rel_accepted_candidates=rel_accepted_candidates,
             rel_dag_candidates=rel_dag_candidates_seq,
+            rel_plays_candidates=rel_plays_candidates_seq,
             rej_summaries=rej_summaries,
             q_summaries=q_summaries,
             mus_errors=mus_errors,
             next_seq_base=self._global_seq,
         )
+
+        # Coordinator-level GLOBAL plays @card(..hi) upper bound check (before DAG!)
+        plays_bad_ids, surviving_plays = self._enforce_coord_plays_upper_bounds(
+            rel_plays_candidates_seq,
+            verdict=verdict,
+            return_accepted=return_accepted,
+            compact=compact,
+            rej_summaries=rej_summaries,
+        )
+        if plays_bad_ids:
+            rel_dag_candidates_seq = [(s, tr) for s, tr in rel_dag_candidates_seq if tr.record.record_id not in plays_bad_ids]
+            rel_accepted_candidates = [tr for tr in rel_accepted_candidates if tr.record.record_id not in plays_bad_ids]
 
         # Deterministic input-order sorting before global DAG cycle check (Point 8)
         rel_dag_candidates_seq.sort(key=lambda pair: (pair[0], pair[1].record.record_id))
@@ -1021,6 +1290,7 @@ class PartitionedDeltaGate:
                             new_dag_edges.append((rk, u, v))
         if new_dag_edges:
             self._coord_store.record_dag_edges(new_dag_edges)
+        self._increment_coord_plays_counts(surviving_plays, cyclic_ids)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         verdict.stats = {

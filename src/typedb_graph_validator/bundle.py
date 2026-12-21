@@ -32,6 +32,7 @@ class PolicyBundle:
     attribute_projection: dict[str, list[str]] = field(default_factory=dict)
     schema_gap_policy: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_SCHEMA_GAP_POLICY))
     effective_plays_max_cards: dict[str, dict[str, int]] = field(default_factory=dict)
+    effective_plays_min_cards: dict[str, dict[str, int]] = field(default_factory=dict)
     owl_import_guards: dict[str, Any] = field(default_factory=dict)
     owl_import_guards_unresolved: list[str] = field(default_factory=list)
     bundle_warnings: list[str] = field(default_factory=list)
@@ -123,6 +124,31 @@ class PolicyBundle:
                                 best_hi = min(best_hi, int(pmap[key]))
                 cur_map[rr] = best_hi
 
+        # 4. plays lower bounds: intersect max(lo) across player ancestors & relation:role ancestors
+        for ptype in list(self.effective_plays_min_cards.keys()):
+            ancs = (self.types.get(ptype) or {}).get("ancestors") or [ptype]
+            cur_map = self.effective_plays_min_cards[ptype]
+            for rr in list(cur_map.keys()):
+                if ":" not in rr:
+                    continue
+                rel_name, role_name = rr.split(":", 1)
+                rel_ancs = (self.types.get(rel_name) or {}).get("ancestors") or [rel_name]
+                ar_list = (self.role_ancestors.get(rel_name) or {}).get(role_name) or [role_name]
+                best_lo = int(cur_map[rr])
+                for pa in ancs:
+                    pmap = self.effective_plays_min_cards.get(pa) or {}
+                    for ra in rel_ancs:
+                        for ro in ar_list:
+                            key = f"{ra}:{ro}"
+                            if key in pmap:
+                                best_lo = max(best_lo, int(pmap[key]))
+                if best_lo >= 1:
+                    cur_map[rr] = best_lo
+                else:
+                    del cur_map[rr]
+            if not cur_map:
+                del self.effective_plays_min_cards[ptype]
+
     @property
     def has_cross_edge_asp_rules(self) -> bool:
         """True if Tier 2 Multi-Shot Clingo solving is required for any configured RBox rule."""
@@ -160,6 +186,7 @@ class PolicyBundle:
             "attribute_projection": self.attribute_projection,
             "schema_gap_policy": self.schema_gap_policy,
             "effective_plays_max_cards": self.effective_plays_max_cards,
+            "effective_plays_min_cards": self.effective_plays_min_cards,
             "owl_import_guards": self.owl_import_guards,
             "owl_import_guards_unresolved": self.owl_import_guards_unresolved,
             "bundle_warnings": self.bundle_warnings,
@@ -176,6 +203,11 @@ class PolicyBundle:
             str(pt): {str(rr): int(hi) for rr, hi in (rr_map or {}).items()}
             for pt, rr_map in raw_pmc.items()
         }
+        raw_pmin = data.get("effective_plays_min_cards") or {}
+        plays_min_cards: dict[str, dict[str, int]] = {
+            str(pt): {str(rr): int(lo) for rr, lo in (rr_map or {}).items() if int(lo) >= 1}
+            for pt, rr_map in raw_pmin.items()
+        }
         return cls(
             bundle_version=str(data.get("bundle_version", "1.0")),
             schema_hash=str(data["schema_hash"]),
@@ -188,6 +220,7 @@ class PolicyBundle:
             attribute_projection=dict(data.get("attribute_projection") or {}),
             schema_gap_policy=policy,
             effective_plays_max_cards=plays_max_cards,
+            effective_plays_min_cards=plays_min_cards,
             owl_import_guards=dict(data.get("owl_import_guards") or {}),
             owl_import_guards_unresolved=list(data.get("owl_import_guards_unresolved") or []),
             bundle_warnings=list(data.get("bundle_warnings") or []),

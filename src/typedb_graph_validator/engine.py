@@ -242,6 +242,13 @@ class DeltaGate:
             if uniq_attrs:
                 self._unique_attrs_by_type[tname] = uniq_attrs
         self._plays_max_by_type: dict[str, dict[str, int]] = bundle.effective_plays_max_cards
+        self._plays_min_by_type: dict[str, dict[str, int]] = bundle.effective_plays_min_cards
+        self._plays_tracked_by_type: dict[str, set[str]] = {}
+        for pt, rrmap in self._plays_max_by_type.items():
+            self._plays_tracked_by_type.setdefault(pt, set()).update(rrmap.keys())
+        for pt, rrmap in self._plays_min_by_type.items():
+            self._plays_tracked_by_type.setdefault(pt, set()).update(rrmap.keys())
+        self._accepted_min_plays_players: dict[str, DeltaRecord] = {}
 
         # Pre-compiled Tier 0 caches
         self._regex_cache: dict[tuple[str, str], re.Pattern[str]] = {}
@@ -2410,6 +2417,9 @@ class DeltaGate:
         new_unique_entries: list[tuple[str, str, str, str]] = []
         plays_inc_counter: dict[tuple[str, str], int] = defaultdict(int)
         for rec in accepted_recs:
+            if self._plays_min_by_type and rec.kind == "entity" and rec.type_name in self._plays_min_by_type:
+                pk_min = rec.key_value or rec.record_id
+                self._accepted_min_plays_players.setdefault(pk_min, rec)
             u_attrs = self._unique_attrs_by_type.get(rec.type_name)
             if u_attrs:
                 ok = rec.key_value or rec.record_id
@@ -2426,12 +2436,15 @@ class DeltaGate:
                                 continue
                             self.dag_index.add_edge(rel_key, u, v, allow_reflexive=allow_ref)
                             new_dag_edges.append((rel_key, u, v))
-                if self._plays_max_by_type:
+                if self._plays_min_by_type and rec.type_name in self._plays_min_by_type:
+                    pk_min = rec.key_value or rec.record_id
+                    self._accepted_min_plays_players.setdefault(pk_min, rec)
+                if self._plays_tracked_by_type:
                     for role, pkeys in rec.roles.items():
                         rr = f"{rec.type_name}:{role}"
                         for pk in pkeys:
                             ptype = rec.player_types.get(pk) or known_keys.get(pk)
-                            if ptype and rr in self._plays_max_by_type.get(ptype, {}):
+                            if ptype and rr in self._plays_tracked_by_type.get(ptype, ()):
                                 plays_inc_counter[(pk, rr)] += 1
         if new_dag_edges:
             self.store.record_dag_edges(new_dag_edges)
@@ -2483,6 +2496,38 @@ class DeltaGate:
 
     def validate_batch(self, batch: DeltaBatch) -> GateVerdict:
         return self._validate_batch_internal(batch, replay_depth=0)
+
+    def check_plays_lower_bounds(self) -> list[TriagedRecord]:
+        """Reject accepted players that still violate mandatory ``plays @card(lo..)`` bounds."""
+        if not self._plays_min_by_type or not self._accepted_min_plays_players:
+            return []
+        pairs: list[tuple[str, str]] = []
+        for pk, rec in self._accepted_min_plays_players.items():
+            for rr in self._plays_min_by_type.get(rec.type_name, {}):
+                pairs.append((pk, rr))
+        if not pairs:
+            return []
+        counts = self.store.get_plays_counts(pairs)
+        rejected: list[TriagedRecord] = []
+        for pk, rec in list(self._accepted_min_plays_players.items()):
+            for rr, min_lo in sorted(self._plays_min_by_type.get(rec.type_name, {}).items()):
+                got = counts.get((pk, rr), 0)
+                if got < int(min_lo):
+                    tr = TriagedRecord(
+                        record=rec,
+                        disposition=TriageDisposition.REJECT,
+                        reason_code="plays_card_lower_not_met",
+                        detail=(
+                            f"Player '{pk}' ({rec.type_name}) plays '{rr}' {got} time(s), "
+                            f"below mandatory plays @card({min_lo}..)."
+                        ),
+                        replayed_count=int(rec.metadata.get("_replayed_count", 0)),
+                    )
+                    self.store.record_rejected(tr)
+                    rejected.append(tr)
+                    del self._accepted_min_plays_players[pk]
+                    break
+        return rejected
 
     def flush_deferred(self, reason: str = "unresolved_dependency_at_flush") -> list[TriagedRecord]:
         if self.read_only:
@@ -2620,6 +2665,19 @@ def run_graph_validation(
                 )
         else:
             agg.deferred_count = still_deferred
+
+    min_plays_rej = gate.check_plays_lower_bounds()
+    if min_plays_rej:
+        if retain_accepted:
+            bad_ids = {t.record.record_id for t in min_plays_rej}
+            agg.accepted = [t for t in agg.accepted if t.record.record_id not in bad_ids]
+            agg.rejected.extend(min_plays_rej)
+        else:
+            assert issue_stats is not None
+            agg.accepted_count = max(0, (agg.accepted_count or 0) - len(min_plays_rej))
+            agg.rejected_count = (agg.rejected_count or 0) + len(min_plays_rej)
+            for tr in min_plays_rej:
+                issue_stats.add_rejected(tr)
 
     elapsed_ms = (time.perf_counter() - t_start) * 1000.0
     proposals = gate.list_schema_gap_proposals(min_occurrences=min_gap_occurrences)

@@ -1180,3 +1180,137 @@ def test_finding2_tgv_enforces_inherited_cardinality_intersection(tmp_path: Path
     )
     assert rc6 == 0 and r6["counts"]["schema_change_candidates"] == 1
     assert any(it["code"] == "plays_card_upper_exceeded" for it in r6["resolution_playbook"])
+
+
+@pytest.mark.parametrize("workers", [1, 4, 8])
+def test_finding3a_plays_lower_bound_enforced_all_workers(tmp_path: Path, workers: int) -> None:
+    bundle = PolicyBundle.from_dict(
+        {
+            "bundle_version": "1.0",
+            "schema_hash": "f3a_hash",
+            "types": {
+                "id": {"kind": "attribute", "abstract": False, "sub": None, "ancestors": ["id"], "value_type": "string"},
+                "anchor": {"kind": "entity", "abstract": False, "sub": None, "ancestors": ["anchor"], "plays": ["group_link:anchor_role"]},
+                "member": {"kind": "entity", "abstract": False, "sub": None, "ancestors": ["member"], "plays": ["group_link:member_role"]},
+                "group_link": {"kind": "relation", "abstract": False, "sub": None, "ancestors": ["group_link"]},
+            },
+            "effective_owns": {
+                "anchor": {"id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"}},
+                "member": {"id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"}},
+                "group_link": {"id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"}},
+            },
+            "effective_roles": {
+                "group_link": {
+                    "anchor_role": {"declaring_rel": "group_link", "overrides": None, "min_card": 1, "max_card": 1, "allowed_players": ["anchor"]},
+                    "member_role": {"declaring_rel": "group_link", "overrides": None, "min_card": 1, "max_card": 1, "allowed_players": ["member"]},
+                }
+            },
+            "role_ancestors": {"group_link": {"anchor_role": ["anchor_role"], "member_role": ["member_role"]}},
+            "key_attrs": {"anchor": ["id"], "member": ["id"], "group_link": ["id"]},
+            "effective_plays_max_cards": {"member": {"group_link:member_role": 2}},
+            "effective_plays_min_cards": {"member": {"group_link:member_role": 1}},
+        }
+    )
+    bp = tmp_path / f"f3a_b_w{workers}.json"
+    bp.write_text(json.dumps(bundle.to_dict()), encoding="utf-8")
+
+    # Stream 1: satisfied (M1 plays group_link:member_role once) -> exit 0, accepted 3, rejected 0
+    s1 = tmp_path / f"f3a_ok_w{workers}.jsonl"
+    o1 = tmp_path / f"f3a_ok_w{workers}.json"
+    s1.write_text(
+        "\n".join(
+            json.dumps(r)
+            for r in [
+                {"id": "a1", "kind": "entity", "type": "anchor", "attrs": {"id": "A1"}},
+                {"id": "m1", "kind": "entity", "type": "member", "attrs": {"id": "M1"}},
+                {"id": "g1", "kind": "relation", "type": "group_link", "attrs": {"id": "G1"}, "roles": {"anchor_role": "A1", "member_role": "M1"}},
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rc1 = tgv_main(["--policy-bundle", str(bp), "--ingest-jsonl", str(s1), "--workers", str(workers), "--read-only", "--format", "json", "--json-output", str(o1), "--quiet"])
+    d1 = json.loads(o1.read_text(encoding="utf-8"))
+    assert rc1 == 0 and d1["counts"]["accepted"] == 3 and d1["counts"]["rejected"] == 0
+
+    # Stream 2: violated (M2 alone without group_link) -> exit 1, accepted 0, rejected 1, plays_card_lower_not_met
+    s2 = tmp_path / f"f3a_bad_w{workers}.jsonl"
+    o2 = tmp_path / f"f3a_bad_w{workers}.json"
+    s2.write_text(json.dumps({"id": "m2", "kind": "entity", "type": "member", "attrs": {"id": "M2"}}) + "\n", encoding="utf-8")
+    rc2 = tgv_main(["--policy-bundle", str(bp), "--ingest-jsonl", str(s2), "--workers", str(workers), "--read-only", "--format", "json", "--json-output", str(o2), "--quiet"])
+    d2 = json.loads(o2.read_text(encoding="utf-8"))
+    assert rc2 == 1 and d2["counts"]["accepted"] == 0 and d2["counts"]["rejected"] == 1
+    pb = {it["code"]: it for it in d2["resolution_playbook"]}
+    assert "plays_card_lower_not_met" in pb
+    assert pb["plays_card_lower_not_met"]["sample_record_ids"] == ["m2"]
+
+
+@pytest.mark.parametrize("workers", [1, 4, 8])
+def test_finding3b_parallel_plays_upper_bound_non_anchor_role(tmp_path: Path, workers: int) -> None:
+    from typedb_graph_validator.parallel import _shard_for_key
+
+    # A1..A4 span 3 shards for w=4 and 4 shards for w=8; anchor_a < target_z alphabetically!
+    anchors = [f"A{i}" for i in range(1, 5)]
+    assert len({_shard_for_key(k, 4) for k in anchors}) >= 3
+    assert len({_shard_for_key(k, 8) for k in anchors}) >= 3
+
+    recs = [{"id": f"a{i}", "kind": "entity", "type": "anchor", "attrs": {"id": f"A{i}"}} for i in range(1, 5)]
+    recs.append({"id": "t1", "kind": "entity", "type": "target", "attrs": {"id": "T1"}})
+    for i in range(1, 5):
+        recs.append(
+            {
+                "id": f"r{i}",
+                "kind": "relation",
+                "type": "assign",
+                "attrs": {"id": f"R{i}"},
+                "roles": {"anchor_a": f"A{i}", "target_z": "T1"},
+            }
+        )
+    stream = tmp_path / f"f3b_w{workers}.jsonl"
+    stream.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    for gap_flag in (True, False):
+        bundle = PolicyBundle.from_dict(
+            {
+                "bundle_version": "1.0",
+                "schema_hash": f"f3b_hash_{gap_flag}",
+                "types": {
+                    "id": {"kind": "attribute", "abstract": False, "sub": None, "ancestors": ["id"], "value_type": "string"},
+                    "anchor": {"kind": "entity", "abstract": False, "sub": None, "ancestors": ["anchor"], "plays": ["assign:anchor_a"]},
+                    "target": {"kind": "entity", "abstract": False, "sub": None, "ancestors": ["target"], "plays": ["assign:target_z"]},
+                    "assign": {"kind": "relation", "abstract": False, "sub": None, "ancestors": ["assign"]},
+                },
+                "effective_owns": {
+                    "anchor": {"id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"}},
+                    "target": {"id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"}},
+                    "assign": {"id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"}},
+                },
+                "effective_roles": {
+                    "assign": {
+                        "anchor_a": {"declaring_rel": "assign", "overrides": None, "min_card": 1, "max_card": 1, "allowed_players": ["anchor"]},
+                        "target_z": {"declaring_rel": "assign", "overrides": None, "min_card": 1, "max_card": 1, "allowed_players": ["target"]},
+                    }
+                },
+                "role_ancestors": {"assign": {"anchor_a": ["anchor_a"], "target_z": ["target_z"]}},
+                "key_attrs": {"anchor": ["id"], "target": ["id"], "assign": ["id"]},
+                "effective_plays_max_cards": {"target": {"assign:target_z": 2}},
+                "schema_gap_policy": {"classify_card_upper_as_gap": gap_flag},
+            }
+        )
+        bp = tmp_path / f"f3b_b_{gap_flag}_w{workers}.json"
+        bp.write_text(json.dumps(bundle.to_dict()), encoding="utf-8")
+        out_j = tmp_path / f"f3b_o_{gap_flag}_w{workers}.json"
+        rc = tgv_main(["--policy-bundle", str(bp), "--ingest-jsonl", str(stream), "--workers", str(workers), "--read-only", "--format", "json", "--json-output", str(out_j), "--quiet"])
+        rep = json.loads(out_j.read_text(encoding="utf-8"))
+        if gap_flag:
+            assert rc == 0
+            assert rep["counts"]["accepted"] == 7
+            assert rep["counts"]["schema_change_candidates"] == 2
+            assert rep["counts"]["rejected"] == 0
+            props = [p for p in rep["schema_gap_proposals"] if p["gap_kind"] == "plays_card_upper_exceeded"]
+            assert len(props) == 1 and props[0]["occurrences"] == 2
+        else:
+            assert rc == 1
+            assert rep["counts"]["accepted"] == 7
+            assert rep["counts"]["rejected"] == 2
+            assert any(it["code"] == "plays_card_upper_exceeded" and it["affected_count"] == 2 for it in rep["resolution_playbook"])
