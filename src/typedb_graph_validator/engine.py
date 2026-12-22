@@ -1761,6 +1761,67 @@ class DeltaGate:
                         None,
                     )
 
+            # Enforce ancestor sum bounds across sibling `as` role splits
+            # (TypeDB 3.14 AllInstancesOfSiblingTypeOrSubtypes, concept/type_/constraint.rs:156).
+            for grp in self.bundle.role_ancestor_groups.get(rec.type_name) or ():
+                grp_roles = [str(r) for r in (grp.get("roles") or [])]
+                anc_rel = str(grp.get("ancestor_rel") or "")
+                anc_role = str(grp.get("ancestor_role") or "")
+                grp_lo = int(grp.get("min_card", 0))
+                grp_hi = int(grp["max_card"]) if grp.get("max_card") is not None else None
+                grp_sum = sum(len(rec.roles.get(r) or []) for r in grp_roles)
+                if grp_sum < grp_lo:
+                    return (
+                        TriagedRecord(
+                            record=rec,
+                            disposition=TriageDisposition.REJECT,
+                            reason_code="missing_mandatory_role",
+                            detail=(
+                                f"Relation '{rec.type_name}' requires at least {grp_lo} total player(s) across "
+                                f"sibling role(s) {grp_roles} overriding '{anc_rel}:{anc_role}' (found {grp_sum})."
+                            ),
+                            replayed_count=replayed_cnt,
+                        ),
+                        None,
+                    )
+                if grp_hi is not None and grp_sum > grp_hi:
+                    detail_msg = (
+                        f"Relation '{rec.type_name}' has {grp_sum} total player(s) across sibling role(s) "
+                        f"{grp_roles} overriding '{anc_rel}:{anc_role}', exceeding max @card={grp_hi}."
+                    )
+                    if policy.get("classify_card_upper_as_gap"):
+                        prop = SchemaGapProposal(
+                            signature=f"role_card_upper_exceeded:{rec.type_name}:{anc_rel}:{anc_role}",
+                            gap_kind="card_upper_exceeded",
+                            target=f"{anc_rel} relates {anc_role}",
+                            occurrences=1,
+                            sample_record_ids=[rec.record_id],
+                            sample_values=[str(grp_sum)],
+                            proposed_tql=f"redefine\n  relation {anc_rel} relates {anc_role} @card({grp_lo}..);",
+                            is_relaxing_or_additive=True,
+                        )
+                        return (
+                            TriagedRecord(
+                                record=rec,
+                                disposition=TriageDisposition.SCHEMA_CHANGE_CANDIDATE,
+                                reason_code="role_card_upper_exceeded",
+                                detail=detail_msg,
+                                schema_gap_signature=prop.signature,
+                                replayed_count=replayed_cnt,
+                            ),
+                            prop,
+                        )
+                    return (
+                        TriagedRecord(
+                            record=rec,
+                            disposition=TriageDisposition.REJECT,
+                            reason_code="role_card_upper_exceeded",
+                            detail=detail_msg,
+                            replayed_count=replayed_cnt,
+                        ),
+                        None,
+                    )
+
             for rule in self._irreflexive_by_rel.get(rec.type_name, []):
                 r1, r2 = str(rule["roles"][0]), str(rule["roles"][1])
                 s1 = set(rec.roles.get(r1) or [])

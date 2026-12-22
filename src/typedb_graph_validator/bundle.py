@@ -33,6 +33,7 @@ class PolicyBundle:
     schema_gap_policy: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_SCHEMA_GAP_POLICY))
     effective_plays_max_cards: dict[str, dict[str, int]] = field(default_factory=dict)
     effective_plays_min_cards: dict[str, dict[str, int]] = field(default_factory=dict)
+    role_ancestor_groups: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     owl_import_guards: dict[str, Any] = field(default_factory=dict)
     owl_import_guards_unresolved: list[str] = field(default_factory=list)
     bundle_warnings: list[str] = field(default_factory=list)
@@ -76,6 +77,7 @@ class PolicyBundle:
             ancs = (self.types.get(rel_name) or {}).get("ancestors") or [rel_name]
             r_anc_map = self.role_ancestors.get(rel_name) or {}
             anc_role_share: dict[tuple[str, str], int] = {}
+            anc_group_members: dict[tuple[str, str], list[str]] = {}
             role_anc_refs: dict[str, list[tuple[str, str]]] = {}
             for role in rmap:
                 ar_list = r_anc_map.get(role) or [role]
@@ -88,8 +90,27 @@ class PolicyBundle:
                         if ar in anc_rmap:
                             refs.append((anc, ar))
                             anc_role_share[(anc, ar)] = anc_role_share.get((anc, ar), 0) + 1
+                            members = anc_group_members.setdefault((anc, ar), [])
+                            if role not in members:
+                                members.append(role)
                             break
                 role_anc_refs[role] = refs
+            if rel_name not in self.role_ancestor_groups:
+                derived_groups: list[dict[str, Any]] = []
+                for (anc, ar), members in sorted(anc_group_members.items()):
+                    if len(members) >= 2:
+                        ameta = self.effective_roles[anc][ar]
+                        derived_groups.append(
+                            {
+                                "ancestor_rel": anc,
+                                "ancestor_role": ar,
+                                "min_card": int(ameta.get("min_card", 0)),
+                                "max_card": int(ameta["max_card"]) if ameta.get("max_card") is not None else None,
+                                "roles": sorted(members),
+                            }
+                        )
+                if derived_groups:
+                    self.role_ancestor_groups[rel_name] = derived_groups
             for role, rmeta in rmap.items():
                 lo = int(rmeta.get("min_card", 0))
                 hi = int(rmeta["max_card"]) if rmeta.get("max_card") is not None else None
@@ -187,6 +208,7 @@ class PolicyBundle:
             "schema_gap_policy": self.schema_gap_policy,
             "effective_plays_max_cards": self.effective_plays_max_cards,
             "effective_plays_min_cards": self.effective_plays_min_cards,
+            "role_ancestor_groups": self.role_ancestor_groups,
             "owl_import_guards": self.owl_import_guards,
             "owl_import_guards_unresolved": self.owl_import_guards_unresolved,
             "bundle_warnings": self.bundle_warnings,
@@ -208,6 +230,21 @@ class PolicyBundle:
             str(pt): {str(rr): int(lo) for rr, lo in (rr_map or {}).items() if int(lo) >= 1}
             for pt, rr_map in raw_pmin.items()
         }
+        raw_rag = data.get("role_ancestor_groups") or {}
+        role_ancestor_groups: dict[str, list[dict[str, Any]]] = {
+            str(rel_k): [
+                {
+                    "ancestor_rel": str(g["ancestor_rel"]),
+                    "ancestor_role": str(g["ancestor_role"]),
+                    "min_card": int(g.get("min_card", 0)),
+                    "max_card": int(g["max_card"]) if g.get("max_card") is not None else None,
+                    "roles": sorted(str(r) for r in (g.get("roles") or [])),
+                }
+                for g in (glist or [])
+                if isinstance(g, dict)
+            ]
+            for rel_k, glist in raw_rag.items()
+        }
         return cls(
             bundle_version=str(data.get("bundle_version", "1.0")),
             schema_hash=str(data["schema_hash"]),
@@ -221,6 +258,7 @@ class PolicyBundle:
             schema_gap_policy=policy,
             effective_plays_max_cards=plays_max_cards,
             effective_plays_min_cards=plays_min_cards,
+            role_ancestor_groups=role_ancestor_groups,
             owl_import_guards=dict(data.get("owl_import_guards") or {}),
             owl_import_guards_unresolved=list(data.get("owl_import_guards_unresolved") or []),
             bundle_warnings=list(data.get("bundle_warnings") or []),

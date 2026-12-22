@@ -1578,3 +1578,73 @@ def test_offen3_readonly_wal_single_temp_copy_all_workers(tmp_path: Path, worker
     assert len(lines) == 1, f"expected 1 tgv_ro_wal_* copy for workers={workers}, got {len(lines)} (pids={lines})"
     assert list(sub_tmp.glob("tgv_ro_wal_*")) == []
     assert after_hashes == before_hashes
+
+
+@pytest.mark.parametrize("workers", [1, 4, 8])
+def test_abweichung3_sibling_as_role_sum_enforced_all_workers(tmp_path: Path, workers: int) -> None:
+    def _make_bundle(gap_flag: bool) -> PolicyBundle:
+        return PolicyBundle.from_dict(
+            {
+                "bundle_version": "1.0",
+                "schema_hash": f"abw3_hash_{gap_flag}",
+                "types": {
+                    "id": {"kind": "attribute", "abstract": False, "sub": None, "ancestors": ["id"], "value_type": "string"},
+                    "node": {"kind": "entity", "abstract": False, "sub": None, "ancestors": ["node"], "plays": ["k:a", "k:b"]},
+                    "p": {"kind": "relation", "abstract": False, "sub": None, "ancestors": ["p"]},
+                    "k": {"kind": "relation", "abstract": False, "sub": "p", "ancestors": ["k", "p"]},
+                },
+                "effective_owns": {
+                    "node": {"id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"}},
+                    "p": {"id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"}},
+                    "k": {"id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"}},
+                },
+                "effective_roles": {
+                    "p": {"end": {"declaring_rel": "p", "overrides": None, "min_card": 1, "max_card": 1, "allowed_players": ["node"]}},
+                    "k": {
+                        "a": {"declaring_rel": "k", "overrides": "end", "min_card": 0, "max_card": 1, "allowed_players": ["node"]},
+                        "b": {"declaring_rel": "k", "overrides": "end", "min_card": 0, "max_card": 1, "allowed_players": ["node"]},
+                    },
+                },
+                "role_ancestors": {"p": {"end": ["end"]}, "k": {"a": ["a", "end"], "b": ["b", "end"]}},
+                "role_ancestor_groups": {
+                    "k": [{"ancestor_rel": "p", "ancestor_role": "end", "min_card": 1, "max_card": 1, "roles": ["a", "b"]}]
+                },
+                "key_attrs": {"node": ["id"], "p": ["id"], "k": ["id"]},
+                "schema_gap_policy": {"classify_card_upper_as_gap": gap_flag},
+            }
+        )
+
+    def _run(tag: str, gap_flag: bool, recs: list[dict]) -> tuple[int, dict]:
+        bp = tmp_path / f"abw3_b_{tag}_{gap_flag}_w{workers}.json"
+        bp.write_text(json.dumps(_make_bundle(gap_flag).to_dict()), encoding="utf-8")
+        sp = tmp_path / f"abw3_{tag}_{gap_flag}_w{workers}.jsonl"
+        op = tmp_path / f"abw3_{tag}_{gap_flag}_w{workers}.json"
+        sp.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+        rc = tgv_main(["--policy-bundle", str(bp), "--ingest-jsonl", str(sp), "--workers", str(workers), "--read-only", "--format", "json", "--json-output", str(op), "--quiet"])
+        return rc, json.loads(op.read_text(encoding="utf-8"))
+
+    n1 = {"id": "n1", "kind": "entity", "type": "node", "attrs": {"id": "N1"}}
+    n2 = {"id": "n2", "kind": "entity", "type": "node", "attrs": {"id": "N2"}}
+
+    # a=0, b=0 -> REJECT missing_mandatory_role (exit 1)
+    rc00, r00 = _run("00", True, [{"id": "k00", "kind": "relation", "type": "k", "attrs": {"id": "K00"}, "roles": {}}])
+    assert rc00 == 1 and r00["counts"]["rejected"] == 1
+    assert any(it["code"] == "missing_mandatory_role" for it in r00["resolution_playbook"])
+
+    # a=1, b=0 -> ACCEPT (exit 0)
+    rc10, r10 = _run("10", True, [n1, {"id": "k10", "kind": "relation", "type": "k", "attrs": {"id": "K10"}, "roles": {"a": "N1"}}])
+    assert rc10 == 0 and r10["counts"]["accepted"] == 2 and r10["counts"]["rejected"] == 0 and r10["counts"]["schema_change_candidates"] == 0
+
+    # a=0, b=1 -> ACCEPT (exit 0)
+    rc01, r01 = _run("01", True, [n1, {"id": "k01", "kind": "relation", "type": "k", "attrs": {"id": "K01"}, "roles": {"b": "N1"}}])
+    assert rc01 == 0 and r01["counts"]["accepted"] == 2 and r01["counts"]["rejected"] == 0 and r01["counts"]["schema_change_candidates"] == 0
+
+    # a=1, b=1 (gap_flag=True) -> SCHEMA_CHANGE_CANDIDATE role_card_upper_exceeded (exit 0)
+    rc11g, r11g = _run("11", True, [n1, n2, {"id": "k11", "kind": "relation", "type": "k", "attrs": {"id": "K11"}, "roles": {"a": "N1", "b": "N2"}}])
+    assert rc11g == 0 and r11g["counts"]["schema_change_candidates"] == 1 and r11g["counts"]["rejected"] == 0
+    assert any(p["gap_kind"] == "card_upper_exceeded" for p in r11g["schema_gap_proposals"])
+
+    # a=1, b=1 (gap_flag=False) -> REJECT role_card_upper_exceeded (exit 1)
+    rc11r, r11r = _run("11", False, [n1, n2, {"id": "k11", "kind": "relation", "type": "k", "attrs": {"id": "K11"}, "roles": {"a": "N1", "b": "N2"}}])
+    assert rc11r == 1 and r11r["counts"]["rejected"] == 1
+    assert any(it["code"] == "role_card_upper_exceeded" for it in r11r["resolution_playbook"])
