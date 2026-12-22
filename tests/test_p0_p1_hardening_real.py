@@ -1485,3 +1485,96 @@ def test_vornachmessung_point2_disk_full_oserror_exits_2_clean_no_partial_report
     )
     assert not out_json.exists(), "partial report must not be written on WAL copy failure"
     assert list(sub_tmp.glob("tgv_ro_wal_*")) == [], "temporary WAL copy directory was not cleaned up"
+
+
+@pytest.mark.parametrize("workers", [1, 4, 8])
+def test_offen3_readonly_wal_single_temp_copy_all_workers(tmp_path: Path, workers: int) -> None:
+    import os
+    import sqlite3
+    import subprocess
+    import sys
+
+    db_path = tmp_path / f"wal_single_copy_w{workers}.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("CREATE TABLE IF NOT EXISTS known_keys (key_val TEXT PRIMARY KEY, type_name TEXT NOT NULL)")
+    conn.execute("INSERT INTO known_keys (key_val, type_name) VALUES ('D1', 'drug')")
+    conn.commit()
+    wal_path = Path(f"{db_path}-wal")
+    shm_path = Path(f"{db_path}-shm")
+    assert wal_path.exists() and wal_path.stat().st_size > 0
+    try:
+        before_hashes = {
+            p.name: _sha256(p)
+            for p in (db_path, wal_path, shm_path)
+            if p.exists()
+        }
+        stream = tmp_path / f"single_copy_w{workers}.jsonl"
+        stream.write_text(
+            json.dumps({"id": "d2", "kind": "entity", "type": "drug", "attrs": {"entity_id": "D2", "label": "Drug 2"}})
+            + "\n",
+            encoding="utf-8",
+        )
+        sub_tmp = tmp_path / f"sub_tmp_sc_w{workers}"
+        sub_tmp.mkdir()
+        hook_dir = tmp_path / f"hook_w{workers}"
+        hook_dir.mkdir()
+        log_file = tmp_path / f"wal_copies_w{workers}.log"
+        (hook_dir / "sitecustomize.py").write_text(
+            "import os, tempfile\n"
+            "_orig_init = tempfile.TemporaryDirectory.__init__\n"
+            "def _wrapped_init(self, suffix=None, prefix=None, dir=None, ignore_cleanup_errors=False, *, delete=True):\n"
+            "    if prefix == 'tgv_ro_wal_':\n"
+            "        lf = os.environ.get('TGV_WAL_LOG')\n"
+            "        if lf:\n"
+            "            with open(lf, 'a', encoding='utf-8') as f:\n"
+            "                f.write(f'{os.getpid()}\\n')\n"
+            "    return _orig_init(self, suffix=suffix, prefix=prefix, dir=dir, ignore_cleanup_errors=ignore_cleanup_errors, delete=delete)\n"
+            "tempfile.TemporaryDirectory.__init__ = _wrapped_init\n",
+            encoding="utf-8",
+        )
+        out_json = tmp_path / f"report_sc_w{workers}.json"
+        env = dict(os.environ)
+        env["TMP"] = str(sub_tmp)
+        env["TEMP"] = str(sub_tmp)
+        env["TMPDIR"] = str(sub_tmp)
+        env["TGV_WAL_LOG"] = str(log_file)
+        old_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{hook_dir}{os.pathsep}{old_pp}" if old_pp else str(hook_dir)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "typedb_graph_validator.cli",
+                "--policy-bundle",
+                str(BIO_BUNDLE_PATH),
+                "--ingest-jsonl",
+                str(stream),
+                "--triage-db",
+                str(db_path),
+                "--read-only",
+                "--workers",
+                str(workers),
+                "--format",
+                "json",
+                "--json-output",
+                str(out_json),
+                "--quiet",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        after_hashes = {
+            p.name: _sha256(p)
+            for p in (db_path, wal_path, shm_path)
+            if p.exists()
+        }
+    finally:
+        conn.close()
+
+    assert proc.returncode == 0, f"rc={proc.returncode}, stderr={proc.stderr}"
+    lines = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
+    assert len(lines) == 1, f"expected 1 tgv_ro_wal_* copy for workers={workers}, got {len(lines)} (pids={lines})"
+    assert list(sub_tmp.glob("tgv_ro_wal_*")) == []
+    assert after_hashes == before_hashes

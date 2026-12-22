@@ -204,14 +204,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
         retain_records = not (bool(args.read_only) and args.export_dir is None)
-        if args.triage_db:
-            store: Any = SQLiteTriageStore(args.triage_db, read_only=bool(args.read_only), retain_records=retain_records)
-        elif bool(args.read_only) and args.export_dir is None:
-            from typedb_graph_validator.store import InMemoryTriageStore
-
-            store = InMemoryTriageStore(retain_records=False)
-        else:
-            store = None
+        store: Any = None
         log(f"[TGV] Validating '{args.ingest_jsonl}' in micro-batches of {args.batch_size} (workers={args.workers}, read_only={bool(args.read_only)})...")
         if args.workers > 1 and not args.commit_live:
             import time as _time
@@ -330,6 +323,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             finally:
                 pgate.close()
         else:
+            if args.triage_db:
+                store = SQLiteTriageStore(args.triage_db, read_only=bool(args.read_only), retain_records=retain_records)
+            elif bool(args.read_only) and args.export_dir is None:
+                from typedb_graph_validator.store import InMemoryTriageStore
+
+                store = InMemoryTriageStore(retain_records=False)
             report = run_graph_validation(
                 bundle,
                 args.ingest_jsonl,

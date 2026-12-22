@@ -201,6 +201,37 @@ class InMemoryTriageStore:
         if src._owl_edges:
             self.record_owl_guard_edges(src._owl_edges.values())
 
+    def export_seed_state(self) -> dict[str, Any]:
+        """Serialize core state dicts for single-copy hydration across spawned worker processes."""
+        return {
+            "known_keys": dict(self._known_keys),
+            "key_payload_hashes": {
+                k: (v.hex() if isinstance(v, bytes) else v)
+                for k, v in self._key_payload_hashes.items()
+            },
+            "dag_edges": list(self._dag_edges),
+            "unique_values": list(self._unique_values.items()),
+            "plays_counts": list(self._plays_counts.items()),
+            "owl_edges": [rec.to_dict() for rec in self._owl_edges.values()],
+        }
+
+    def merge_seed_state(self, state: dict[str, Any]) -> None:
+        """Merge a serialized state dict produced by ``export_seed_state`` into self."""
+        if state.get("known_keys"):
+            self._known_keys.update(state["known_keys"])
+        if state.get("key_payload_hashes"):
+            self.record_key_payload_hashes(state["key_payload_hashes"].items())
+        if state.get("dag_edges"):
+            self.record_dag_edges(state["dag_edges"])
+        if state.get("unique_values"):
+            self.record_unique_values((ot, an, av, ok) for (ot, an, av), ok in state["unique_values"])
+        for (pk, rr), cnt in state.get("plays_counts") or ():
+            k = (str(pk), str(rr))
+            self._plays_counts[k] = max(self._plays_counts.get(k, 0), int(cnt))
+        owl_dicts = state.get("owl_edges") or ()
+        if owl_dicts:
+            self.record_owl_guard_edges(DeltaRecord.from_dict(d) for d in owl_dicts)
+
     def record_dag_edges(self, edges: Iterable[tuple[str, str, str]]) -> None:
         for e in edges:
             self._dag_edges.add((str(e[0]), str(e[1]), str(e[2])))
@@ -760,6 +791,15 @@ class SQLiteTriageStore:
             self.increment_plays_counts((pk, rr, cnt) for (pk, rr), cnt in src._plays_counts.items())
         if src._owl_edges:
             self.record_owl_guard_edges(src._owl_edges.values())
+
+    def merge_seed_state(self, state: dict[str, Any]) -> None:
+        """Seed this SQLite store (or its read-only overlay) from a serialized seed state dict."""
+        if self._overlay is not None:
+            self._overlay.merge_seed_state(state)
+            return
+        tmp = InMemoryTriageStore(retain_records=False)
+        tmp.merge_seed_state(state)
+        self.merge_state_from(tmp)
 
     def record_dag_edges(self, edges: Iterable[tuple[str, str, str]]) -> None:
         if self._overlay is not None:

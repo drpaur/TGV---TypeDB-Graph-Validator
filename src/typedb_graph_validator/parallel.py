@@ -111,7 +111,7 @@ def _init_worker(
     sid: int,
     acyclic_rel_types: set[str],
     playable_types: set[str],
-    seed_db_path: str | None = None,
+    seed_state: dict[str, Any] | None = None,
     retain_records: bool = True,
     plays_guarded_rels: set[str] | None = None,
     plays_min_types: set[str] | None = None,
@@ -137,15 +137,8 @@ def _init_worker(
         _WORKER_STORE = SQLiteTriageStore(shard_path, read_only=read_only, retain_records=retain_records)
     else:
         _WORKER_STORE = InMemoryTriageStore(retain_records=retain_records)
-    if seed_db_path is not None and (read_only or not shard_existed):
-        sp = Path(seed_db_path)
-        if sp.exists():
-            seed_ro = SQLiteTriageStore(sp, read_only=True, retain_records=retain_records)
-            try:
-                assert seed_ro._overlay is not None
-                _WORKER_STORE.merge_state_from(seed_ro._overlay)
-            finally:
-                seed_ro.close()
+    if seed_state is not None and (read_only or not shard_existed):
+        _WORKER_STORE.merge_seed_state(seed_state)
     fetcher = InMemoryNeighborhoodFetcher()
     _WORKER_GATE = DeltaGate(bundle, store=_WORKER_STORE, fetcher=fetcher, read_only=read_only)
 
@@ -389,11 +382,15 @@ class PartitionedDeltaGate:
             )
         else:
             self._coord_store = InMemoryTriageStore(retain_records=self._retain_records)
-        if seed_str is not None and (self.read_only or not coord_existed):
+        # Hydrate single-file seed DB ONCE in the coordinator (1 WAL temp copy total, closed before spawning workers!)
+        seed_state: dict[str, Any] | None = None
+        if seed_str is not None:
             seed_ro = SQLiteTriageStore(seed_str, read_only=True, retain_records=self._retain_records)
             try:
                 assert seed_ro._overlay is not None
-                self._coord_store.merge_state_from(seed_ro._overlay)
+                if self.read_only or not coord_existed:
+                    self._coord_store.merge_state_from(seed_ro._overlay)
+                seed_state = seed_ro._overlay.export_seed_state()
             finally:
                 seed_ro.close()
         og = bundle.owl_import_guards or bundle.rbox_rules.get("owl_import_guards") or {}
@@ -471,7 +468,7 @@ class PartitionedDeltaGate:
                     sid,
                     acyclic_rel_types,
                     playable_types,
-                    seed_str,
+                    seed_state,
                     self._retain_records,
                     plays_guarded_rels,
                     plays_min_types,
