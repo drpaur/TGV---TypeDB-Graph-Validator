@@ -228,7 +228,6 @@ def _format_worker_verdict(
             "replayed_count": len(verdict.replayed_verdicts),
             "proposals": prop_list,
             "proposal_sample_seqs": sample_seqs,
-            "top_blocking": _WORKER_GATE.top_blocking_dependencies(limit=200),
             "accepted_keys": acc_keys,
             "plays_accepted": plays_acc,
             "plays_min_accepted": plays_min_acc,
@@ -253,7 +252,6 @@ def _format_worker_verdict(
         "replayed_count": len(verdict.replayed_verdicts),
         "proposals": prop_list,
         "proposal_sample_seqs": sample_seqs,
-        "top_blocking": _WORKER_GATE.top_blocking_dependencies(limit=200),
         "accepted_keys": acc_keys,
         "plays_accepted": plays_acc,
         "plays_min_accepted": plays_min_acc,
@@ -320,6 +318,11 @@ def _worker_deferred_count(_unused: int) -> int:
     return int(_WORKER_STORE.counts()["deferred"])
 
 
+def _worker_top_blocking(_unused: int) -> list[tuple[str, int]]:
+    assert _WORKER_STORE is not None
+    return _WORKER_STORE.top_blocking_dependencies(limit=None)
+
+
 def _worker_flush_deferred(_unused: int) -> list[dict[str, Any]]:
     assert _WORKER_GATE is not None
     return [t.to_dict() for t in _WORKER_GATE.flush_deferred()]
@@ -382,7 +385,8 @@ class PartitionedDeltaGate:
             )
         else:
             self._coord_store = InMemoryTriageStore(retain_records=self._retain_records)
-        # Hydrate single-file seed DB ONCE in the coordinator (1 WAL temp copy total, closed before spawning workers!)
+        # Hydrate single-file seed DB ONCE in the coordinator (1 WAL temp copy total, closed before spawning workers!).
+        # In writable mode, skip re-merging into an already existing coordinator.sqlite so persisted state is preserved.
         seed_state: dict[str, Any] | None = None
         if seed_str is not None:
             seed_ro = SQLiteTriageStore(seed_str, read_only=True, retain_records=self._retain_records)
@@ -406,7 +410,6 @@ class PartitionedDeltaGate:
         self._shard_proposals: dict[int, dict[str, dict[str, Any]]] = {}
         self._shard_sample_seqs: dict[int, dict[str, int]] = {}
         self._coord_proposals: dict[str, SchemaGapProposal] = {}
-        self._shard_blocking: dict[int, dict[str, int]] = {}
         self._all_deferred: list[TriagedRecord] = []
         self._all_quarantined: list[TriagedRecord] = []
         self._all_rejected: list[TriagedRecord] = []
@@ -493,7 +496,6 @@ class PartitionedDeltaGate:
             cur = self._shard_sample_seqs.setdefault(sid, {})
             for rid, seq_v in s_seqs.items():
                 cur.setdefault(str(rid), int(seq_v))
-        self._shard_blocking[sid] = {str(dep): int(cnt) for dep, cnt in res["top_blocking"]}
         for rd in res.get("plays_min_accepted") or ():
             rec = DeltaRecord.from_dict(rd)
             self._accepted_min_plays_players.setdefault(rec.key_value or rec.record_id, rec)
@@ -558,7 +560,8 @@ class PartitionedDeltaGate:
             if hit_info is not None:
                 pk, ptype, role, found_cnt, max_hi = hit_info
                 bad_ids.add(rec.record_id)
-                self._accepted_min_plays_players.pop(rec.key_value or rec.record_id, None)
+                if rec.type_name in self._plays_min_by_type:
+                    self._accepted_min_plays_players.pop(rec.key_value or rec.record_id, None)
                 p_kind = (self.bundle.types.get(ptype) or {}).get("kind", "entity")
                 msg = (
                     f"Player '{pk}' ({ptype}) would play '{rec.type_name}:{role}' "
@@ -1315,7 +1318,6 @@ class PartitionedDeltaGate:
                 flushed.append(tr)
                 self._all_rejected.append(tr)
         self._all_deferred.clear()
-        self._shard_blocking.clear()
         self._worker_deferred = {sid: 0 for sid in range(self.workers)}
         return flushed
 
@@ -1402,9 +1404,10 @@ class PartitionedDeltaGate:
 
     def top_blocking_dependencies(self, limit: int = 20) -> list[tuple[str, int]]:
         totals: Counter[str] = Counter()
-        for bmap in self._shard_blocking.values():
-            for dep, cnt in bmap.items():
-                totals[dep] += int(cnt)
+        futs = [self._pools[sid].submit(_worker_top_blocking, sid) for sid in range(self.workers)]
+        for fut in futs:
+            for dep, cnt in fut.result():
+                totals[str(dep)] += int(cnt)
         return sorted(totals.items(), key=lambda x: (-x[1], x[0]))[: max(0, int(limit))]
 
     def close(self) -> None:

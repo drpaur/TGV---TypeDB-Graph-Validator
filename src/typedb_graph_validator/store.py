@@ -34,7 +34,7 @@ class TriageStore(Protocol):
     def park_deferred(self, triaged: TriagedRecord) -> None: ...
     def pop_ready_for_keys(self, available_keys: Iterable[str]) -> list[DeltaRecord]: ...
     def flush_expired_deferred(self, reason: str = "unresolved_dependency_at_flush") -> list[TriagedRecord]: ...
-    def top_blocking_dependencies(self, limit: int = 20) -> list[tuple[str, int]]: ...
+    def top_blocking_dependencies(self, limit: int | None = 20) -> list[tuple[str, int]]: ...
     def record_quarantined(self, triaged: TriagedRecord) -> None: ...
     def record_rejected(self, triaged: TriagedRecord) -> None: ...
     def record_schema_gap(self, triaged: TriagedRecord, proposal: SchemaGapProposal) -> None: ...
@@ -307,11 +307,13 @@ class InMemoryTriageStore:
                     out.append(tr.record)
         return out
 
-    def top_blocking_dependencies(self, limit: int = 20) -> list[tuple[str, int]]:
+    def top_blocking_dependencies(self, limit: int | None = 20) -> list[tuple[str, int]]:
         if not self.retain_records:
-            return sorted(self._dep_counts.items(), key=lambda x: (-x[1], x[0]))[: max(0, int(limit))]
+            items = sorted(self._dep_counts.items(), key=lambda x: (-x[1], x[0]))
+            return items if limit is None else items[: max(0, int(limit))]
         counter = Counter({dep: len(rids) for dep, rids in self._deps_to_rec.items() if rids})
-        return sorted(counter.items(), key=lambda x: (-x[1], x[0]))[: max(0, int(limit))]
+        items = sorted(counter.items(), key=lambda x: (-x[1], x[0]))
+        return items if limit is None else items[: max(0, int(limit))]
 
     def record_quarantined(self, triaged: TriagedRecord) -> None:
         if not self.retain_records:
@@ -967,20 +969,30 @@ class SQLiteTriageStore:
         self._conn.commit()
         return ready_records
 
-    def top_blocking_dependencies(self, limit: int = 20) -> list[tuple[str, int]]:
+    def top_blocking_dependencies(self, limit: int | None = 20) -> list[tuple[str, int]]:
         if self._overlay is not None:
             return self._overlay.top_blocking_dependencies(limit=limit)
         assert self._conn is not None
-        cur = self._conn.execute(
-            """
-            SELECT dep_key, COUNT(DISTINCT record_id) AS cnt
-            FROM deferred_deps
-            GROUP BY dep_key
-            ORDER BY cnt DESC, dep_key ASC
-            LIMIT ?
-            """,
-            (max(0, int(limit)),),
-        )
+        if limit is None:
+            cur = self._conn.execute(
+                """
+                SELECT dep_key, COUNT(DISTINCT record_id) AS cnt
+                FROM deferred_deps
+                GROUP BY dep_key
+                ORDER BY cnt DESC, dep_key ASC
+                """
+            )
+        else:
+            cur = self._conn.execute(
+                """
+                SELECT dep_key, COUNT(DISTINCT record_id) AS cnt
+                FROM deferred_deps
+                GROUP BY dep_key
+                ORDER BY cnt DESC, dep_key ASC
+                LIMIT ?
+                """,
+                (max(0, int(limit)),),
+            )
         return [(str(r[0]), int(r[1])) for r in cur.fetchall()]
 
     def flush_expired_deferred(self, reason: str = "unresolved_dependency_at_flush") -> list[TriagedRecord]:

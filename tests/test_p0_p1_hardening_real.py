@@ -1112,18 +1112,18 @@ def test_finding2_tgv_enforces_inherited_cardinality_intersection(tmp_path: Path
                 "link": {
                     "end": {"declaring_rel": "link", "overrides": None, "min_card": 1, "max_card": 1, "allowed_players": ["base_e", "wide_e", "narrow_e"]},
                 },
-                # Subtype attempts to widen end 1..1 -> 0.. (MUST intersect to 1..1!)
+                # Subtype attempts to widen via TypeDB-valid `relates wide_end as end @card(0..)` (MUST intersect to 1..1!)
                 "wide_link": {
-                    "end": {"declaring_rel": "link", "overrides": None, "min_card": 0, "max_card": None, "allowed_players": ["base_e", "wide_e", "narrow_e"]},
+                    "wide_end": {"declaring_rel": "wide_link", "overrides": "end", "min_card": 0, "max_card": None, "allowed_players": ["base_e", "wide_e", "narrow_e"]},
                 },
             },
-            "role_ancestors": {"link": {"end": ["end"]}, "wide_link": {"end": ["end"]}},
+            "role_ancestors": {"link": {"end": ["end"]}, "wide_link": {"wide_end": ["wide_end", "end"]}},
             "key_attrs": {"base_e": ["id"], "wide_e": ["id"], "narrow_e": ["id"], "link": ["id"], "wide_link": ["id"]},
             # Subtype attempts to widen plays 0..1 -> 0..5 (MUST intersect to 0..1!)
             "effective_plays_max_cards": {
-                "base_e": {"link:end": 1, "wide_link:end": 1},
-                "wide_e": {"link:end": 5, "wide_link:end": 5},
-                "narrow_e": {"link:end": 1, "wide_link:end": 1},
+                "base_e": {"link:end": 1, "wide_link:wide_end": 1},
+                "wide_e": {"link:end": 5, "wide_link:wide_end": 5},
+                "narrow_e": {"link:end": 1, "wide_link:wide_end": 1},
             },
         }
     )
@@ -1157,17 +1157,17 @@ def test_finding2_tgv_enforces_inherited_cardinality_intersection(tmp_path: Path
     assert rc4 == 1 and r4["counts"]["rejected"] == 1
     assert any(it["code"] == "missing_mandatory_role" for it in r4["resolution_playbook"])
 
-    # 5. wide_link with 2 ends -> SCHEMA_CHANGE_CANDIDATE role_card_upper_exceeded
+    # 5. wide_link with 2 wide_ends -> SCHEMA_CHANGE_CANDIDATE role_card_upper_exceeded
     rc5, r5 = _run(
         "l2",
         [
             {"id": "e1", "kind": "entity", "type": "base_e", "attrs": {"id": "E1", "tag": "t"}},
             {"id": "e2", "kind": "entity", "type": "base_e", "attrs": {"id": "E2", "tag": "t"}},
-            {"id": "l2", "kind": "relation", "type": "wide_link", "attrs": {"id": "L2"}, "roles": {"end": ["E1", "E2"]}},
+            {"id": "l2", "kind": "relation", "type": "wide_link", "attrs": {"id": "L2"}, "roles": {"wide_end": ["E1", "E2"]}},
         ],
     )
     assert rc5 == 0 and r5["counts"]["schema_change_candidates"] == 1
-    assert any(p["signature"] == "role_card_upper_exceeded:wide_link:end" for p in r5["schema_gap_proposals"])
+    assert any(p["signature"] == "role_card_upper_exceeded:wide_link:wide_end" for p in r5["schema_gap_proposals"])
 
     # 6. wide_e playing link:end twice -> 2nd relation is SCHEMA_CHANGE_CANDIDATE plays_card_upper_exceeded
     rc6, r6 = _run(
@@ -1344,9 +1344,9 @@ def test_finding4_valid_subtype_narrowing_enforced_parent_vs_subtype(tmp_path: P
             },
             "effective_roles": {
                 "parent_link": {"end": {"declaring_rel": "parent_link", "overrides": None, "min_card": 0, "max_card": None, "allowed_players": ["parent_e", "child_e"]}},
-                "child_link": {"end": {"declaring_rel": "child_link", "overrides": None, "min_card": 1, "max_card": 1, "allowed_players": ["parent_e", "child_e"]}},
+                "child_link": {"child_end": {"declaring_rel": "child_link", "overrides": "end", "min_card": 1, "max_card": 1, "allowed_players": ["parent_e", "child_e"]}},
             },
-            "role_ancestors": {"parent_link": {"end": ["end"]}, "child_link": {"end": ["end"]}},
+            "role_ancestors": {"parent_link": {"end": ["end"]}, "child_link": {"child_end": ["child_end", "end"]}},
             "key_attrs": {"parent_e": ["id"], "child_e": ["id"], "parent_link": ["id"], "child_link": ["id"]},
             "effective_plays_max_cards": {"child_e": {"parent_link:end": 1}},
             "effective_plays_min_cards": {"child_e": {"parent_link:end": 1}},
@@ -1381,7 +1381,7 @@ def test_finding4_valid_subtype_narrowing_enforced_parent_vs_subtype(tmp_path: P
         [
             {"id": "c1", "kind": "entity", "type": "child_e", "attrs": {"id": "C1", "tag": "t"}},
             {"id": "pl_c1", "kind": "relation", "type": "parent_link", "attrs": {"id": "PLC1"}, "roles": {"end": "C1"}},
-            {"id": "cl_ok", "kind": "relation", "type": "child_link", "attrs": {"id": "CLOK"}, "roles": {"end": "C1"}},
+            {"id": "cl_ok", "kind": "relation", "type": "child_link", "attrs": {"id": "CLOK"}, "roles": {"child_end": "C1"}},
         ],
     )
     assert rc_cok == 0 and rcok["counts"]["accepted"] == 3 and rcok["counts"]["rejected"] == 0 and rcok["counts"]["schema_change_candidates"] == 0
@@ -1406,11 +1406,11 @@ def test_finding4_valid_subtype_narrowing_enforced_parent_vs_subtype(tmp_path: P
         [
             {"id": "px", "kind": "entity", "type": "parent_e", "attrs": {"id": "PX"}},
             {"id": "py", "kind": "entity", "type": "parent_e", "attrs": {"id": "PY"}},
-            {"id": "cr2", "kind": "relation", "type": "child_link", "attrs": {"id": "CR2"}, "roles": {"end": ["PX", "PY"]}},
+            {"id": "cr2", "kind": "relation", "type": "child_link", "attrs": {"id": "CR2"}, "roles": {"child_end": ["PX", "PY"]}},
         ],
     )
     assert rc_r2 == 0 and rr2["counts"]["schema_change_candidates"] == 1
-    assert any(p["signature"] == "role_card_upper_exceeded:child_link:end" for p in rr2["schema_gap_proposals"])
+    assert any(p["signature"] == "role_card_upper_exceeded:child_link:child_end" for p in rr2["schema_gap_proposals"])
 
     # Subtype plays: 0 -> REJECT plays_card_lower_not_met; 2 -> SCHEMA_CHANGE_CANDIDATE plays_card_upper_exceeded
     rc_p0, rp0 = _run("p0", [{"id": "cp0", "kind": "entity", "type": "child_e", "attrs": {"id": "CP0", "tag": "t"}}])
@@ -1648,3 +1648,159 @@ def test_abweichung3_sibling_as_role_sum_enforced_all_workers(tmp_path: Path, wo
     rc11r, r11r = _run("11", False, [n1, n2, {"id": "k11", "kind": "relation", "type": "k", "attrs": {"id": "K11"}, "roles": {"a": "N1", "b": "N2"}}])
     assert rc11r == 1 and r11r["counts"]["rejected"] == 1
     assert any(it["code"] == "role_card_upper_exceeded" for it in r11r["resolution_playbook"])
+
+
+@pytest.mark.parametrize("workers", [1, 4, 8])
+def test_abweichung4_top_blocking_dependencies_exact_across_shards(tmp_path: Path, workers: int) -> None:
+    from typedb_graph_validator.parallel import _shard_for_key
+
+    # Pick 4 anchor keys spread across 4 distinct shards for w=4 (and >=3 shards for w=8)
+    anchors_by_shard: dict[int, str] = {}
+    i = 0
+    while len(anchors_by_shard) < 4:
+        cand = f"SHARD_ANCHOR_{i}"
+        sh = _shard_for_key(cand, 4)
+        anchors_by_shard.setdefault(sh, cand)
+        i += 1
+    anchors = [anchors_by_shard[s] for s in sorted(anchors_by_shard)]
+
+    recs = [
+        {"id": f"d_{s}", "kind": "entity", "type": "drug", "attrs": {"entity_id": a, "label": f"Drug {s}"}}
+        for s, a in enumerate(anchors)
+    ]
+    # On EACH shard, create 205 distinct alphabetically-earlier missing targets (count 1 each)
+    # so per-shard limit=200 drops "Z_GLOBAL_TOP" (count 1 per shard, count 4 globally!).
+    noise_counter = 0
+    for s, a in enumerate(anchors):
+        for j in range(205):
+            noise_counter += 1
+            miss_k = f"A_MISS_{s}_{j:03d}"
+            recs.append(
+                {
+                    "id": f"n_{noise_counter}",
+                    "kind": "relation",
+                    "type": "treats",
+                    "attrs": {"edge_id": f"NE_{noise_counter}", "population": "adult", "evidence_grade": "high"},
+                    "roles": {"agent": a, "target": miss_k},
+                }
+            )
+        recs.append(
+            {
+                "id": f"z_{s}",
+                "kind": "relation",
+                "type": "treats",
+                "attrs": {"edge_id": f"ZE_{s}", "population": "adult", "evidence_grade": "high"},
+                "roles": {"agent": a, "target": "Z_GLOBAL_TOP"},
+            }
+        )
+
+    stream = tmp_path / f"abw4_w{workers}.jsonl"
+    stream.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+    out_j = tmp_path / f"abw4_w{workers}.json"
+    rc = tgv_main(
+        [
+            "--policy-bundle",
+            str(BIO_BUNDLE_PATH),
+            "--ingest-jsonl",
+            str(stream),
+            "--workers",
+            str(workers),
+            "--read-only",
+            "--format",
+            "json",
+            "--json-output",
+            str(out_j),
+            "--quiet",
+        ]
+    )
+    assert rc == 0
+    rep = json.loads(out_j.read_text(encoding="utf-8"))
+    top = rep["top_blocking_dependencies"]
+    assert top, "expected non-empty top_blocking_dependencies"
+    assert top[0]["dep_key"] == "Z_GLOBAL_TOP", f"expected Z_GLOBAL_TOP at rank 1 for w={workers}, got {top[:5]}"
+    assert top[0]["blocked_records"] == 4
+
+
+@pytest.mark.parametrize("workers", [1, 4, 8])
+def test_abweichung5_narrowing_widening_mutation_sensitive_and_owns_defaults(
+    tmp_path: Path, workers: int
+) -> None:
+    # Part (a): Mutation-sensitive check on PolicyBundle._intersect_inherited_cardinalities
+    raw_bundle = {
+        "bundle_version": "1.0",
+        "schema_hash": "abw5_hash",
+        "types": {
+            "id": {"kind": "attribute", "abstract": False, "sub": None, "ancestors": ["id"], "value_type": "string"},
+            "title": {"kind": "attribute", "abstract": False, "sub": None, "ancestors": ["title"], "value_type": "string"},
+            "tag": {"kind": "attribute", "abstract": False, "sub": None, "ancestors": ["tag"], "value_type": "string"},
+            "req": {"kind": "attribute", "abstract": False, "sub": None, "ancestors": ["req"], "value_type": "string"},
+            "base": {"kind": "entity", "abstract": False, "sub": None, "ancestors": ["base"]},
+            "child_wide": {"kind": "entity", "abstract": False, "sub": "base", "ancestors": ["child_wide", "base"]},
+            "child_narrow": {"kind": "entity", "abstract": False, "sub": "base", "ancestors": ["child_narrow", "base"]},
+        },
+        "effective_owns": {
+            "base": {
+                "id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"},
+                "title": {"card": "0..1", "min_card": 0, "max_card": 1, "key": False, "unique": False, "is_list": False, "value_type": "string"},
+                "tag": {"card": "0..", "min_card": 0, "max_card": None, "key": False, "unique": False, "is_list": True, "value_type": "string"},
+                "req": {"card": "1..1", "min_card": 1, "max_card": 1, "key": False, "unique": False, "value_type": "string"},
+            },
+            # Raw JSON intentionally widens req 1..1 -> 0..5; PolicyBundle.__post_init__ MUST intersect back to 1..1!
+            "child_wide": {
+                "id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"},
+                "title": {"card": "0..1", "min_card": 0, "max_card": 1, "key": False, "unique": False, "is_list": False, "value_type": "string"},
+                "tag": {"card": "0..", "min_card": 0, "max_card": None, "key": False, "unique": False, "is_list": True, "value_type": "string"},
+                "req": {"card": "0..5", "min_card": 0, "max_card": 5, "key": False, "unique": False, "value_type": "string"},
+            },
+            # Valid narrowing: title 0..1 -> 1..1
+            "child_narrow": {
+                "id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True, "unique": False, "value_type": "string"},
+                "title": {"card": "1..1", "min_card": 1, "max_card": 1, "key": False, "unique": False, "is_list": False, "value_type": "string"},
+                "tag": {"card": "0..", "min_card": 0, "max_card": None, "key": False, "unique": False, "is_list": True, "value_type": "string"},
+                "req": {"card": "1..1", "min_card": 1, "max_card": 1, "key": False, "unique": False, "value_type": "string"},
+            },
+        },
+        "effective_roles": {},
+        "role_ancestors": {},
+        "key_attrs": {"base": ["id"], "child_wide": ["id"], "child_narrow": ["id"]},
+    }
+    bundle = PolicyBundle.from_dict(raw_bundle)
+    # Without _intersect_inherited_cardinalities, child_wide.req would still be 0..5!
+    assert bundle.effective_owns["child_wide"]["req"]["min_card"] == 1
+    assert bundle.effective_owns["child_wide"]["req"]["max_card"] == 1
+
+    bp = tmp_path / f"abw5_b_w{workers}.json"
+    bp.write_text(json.dumps(raw_bundle), encoding="utf-8")
+
+    # Part (b): unannotated unordered owns (0..1) flags 2 values; ordered owns[] (0..) accepts 2 values
+    stream = tmp_path / f"abw5_w{workers}.jsonl"
+    recs = [
+        {"id": "b_ok", "kind": "entity", "type": "base", "attrs": {"id": "B1", "title": "one", "tag": ["x", "y"], "req": "r"}},
+        {"id": "b_t2", "kind": "entity", "type": "base", "attrs": {"id": "B2", "title": ["one", "two"], "req": "r"}},
+        {"id": "cw_0", "kind": "entity", "type": "child_wide", "attrs": {"id": "CW0"}},
+        {"id": "cn_0", "kind": "entity", "type": "child_narrow", "attrs": {"id": "CN0", "req": "r"}},
+    ]
+    stream.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+    out_j = tmp_path / f"abw5_o_w{workers}.json"
+    rc = tgv_main(
+        [
+            "--policy-bundle",
+            str(bp),
+            "--ingest-jsonl",
+            str(stream),
+            "--workers",
+            str(workers),
+            "--read-only",
+            "--format",
+            "json",
+            "--json-output",
+            str(out_j),
+            "--quiet",
+        ]
+    )
+    assert rc == 1
+    rep = json.loads(out_j.read_text(encoding="utf-8"))
+    assert rep["counts"]["accepted"] == 1
+    assert rep["counts"]["schema_change_candidates"] == 1
+    assert rep["counts"]["rejected"] == 2
+    assert any(p["signature"] == "card_upper_exceeded:base:title" for p in rep["schema_gap_proposals"])
