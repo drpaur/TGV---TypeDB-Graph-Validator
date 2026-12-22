@@ -1546,13 +1546,14 @@ def test_offen3_readonly_wal_single_temp_copy_all_workers(tmp_path: Path, worker
         (hook_dir / "sitecustomize.py").write_text(
             "import os, tempfile\n"
             "_orig_init = tempfile.TemporaryDirectory.__init__\n"
-            "def _wrapped_init(self, suffix=None, prefix=None, dir=None, ignore_cleanup_errors=False, *, delete=True):\n"
+            "def _wrapped_init(self, *args, **kwargs):\n"
+            "    prefix = kwargs.get('prefix', args[1] if len(args) > 1 else None)\n"
             "    if prefix == 'tgv_ro_wal_':\n"
             "        lf = os.environ.get('TGV_WAL_LOG')\n"
             "        if lf:\n"
             "            with open(lf, 'a', encoding='utf-8') as f:\n"
             "                f.write(f'{os.getpid()}\\n')\n"
-            "    return _orig_init(self, suffix=suffix, prefix=prefix, dir=dir, ignore_cleanup_errors=ignore_cleanup_errors, delete=delete)\n"
+            "    return _orig_init(self, *args, **kwargs)\n"
             "tempfile.TemporaryDirectory.__init__ = _wrapped_init\n",
             encoding="utf-8",
         )
