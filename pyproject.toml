@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Real-time continuous-import validator, 5-way issue triage, and resolution reporter for TypeDB 3.x (companion to typedb-schema-validator)"
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     { name = "typedb-graph-validator contributors" },
 ]
@@ -19,7 +19,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Database",

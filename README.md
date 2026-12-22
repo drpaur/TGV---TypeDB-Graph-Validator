@@ -1,6 +1,6 @@
 # typedb-graph-validator (TGV)
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![TypeDB 3.x / TypeQL 3](https://img.shields.io/badge/TypeDB-3.x%20%7C%20TypeQL%203-blueviolet.svg)](https://typedb.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Status: Active Development (Alpha)](https://img.shields.io/badge/Status-Active%20Development%20(Alpha)-orange.svg)](#two-pipeline-architecture-tsv--tgv--tsv)
