@@ -33,6 +33,19 @@ Real-time **continuous-import validator, 5-way issue triage, and actionable reso
 | **`SCHEMA_CHANGE_CANDIDATE`** | Systematic TBox gap (unknown `@values`, missing `owns`/`plays`, `@card` or `plays @card(..hi)` upper bound hit) | Deduplicated into ranked `SchemaGapProposal`s + parseable `proposed_schema_patch.tql` + TSV back-check command |
 | **`REJECT`** | Genuinely invalid data (`@regex`, `@range`, value type, `@unique` collision, mandatory attr/role, conditional `owns`, numeric comparison, irreflexivity, asymmetry, DAG cycle, unresolved at flush) | Dropped with exact `reason_code`, cycle path / MUS trace, and ETL fix action |
 
+### Completion & Repair Loop (How to Use Triage Outputs)
+
+![TGV Import Completion & Repair Loop](docs/tgv_remediation_loop.png)
+
+Every row written to `--export-dir` (`deferred.jsonl`, `quarantined.jsonl`, `rejected.jsonl`) keeps **both** its diagnosis (`reason_code`, `detail`, `missing_deps`, `conflicting_ids`, `mus`) **and** the full original `"record"` payload, so nothing is lost:
+
+- **`DEFER` (missing parts & auto-replay):** Check `top_blocking_dependencies` in the report to see which missing keys block the most edges. Backfill **only those missing entities/relations** against the same `--triage-db` — TGV automatically replays unlocked records without re-sending `deferred.jsonl`. Close out a finished import series with `--flush-deferred`.
+- **`QUARANTINE` (human curation):** Review grouped `reason_code` / `mus` traces and `conflicting_ids`, then either relax/scope the rule, normalize `row["record"]` into a re-ingest JSONL, or archive the file as deliberately excluded data.
+- **`SCHEMA_CHANGE_CANDIDATE` (safe schema evolution):** Validate `proposed_schema_patch.tql` back through TSV (`--diff-base-path --require-additive --require-new-min-zero`), regenerate `policy_bundle.json`, and re-ingest the affected records.
+- **`REJECT` (root-cause repair):** Fix the upstream ETL bug shown by `reason_code` / cycle path / `mus` (or patch `row["record"]` directly) and feed the repaired JSONL back through TGV.
+
+See the step-by-step operator playbook in **[`docs/REMEDIATION_WORKFLOW.md`](docs/REMEDIATION_WORKFLOW.md)**.
+
 ## High-Throughput & Persistent Runtime Features (P0 + P1)
 
 - **Batched disjunctive pair `READ` (`TypeDBNeighborhoodFetcher`):** Queries candidate RBox conflicts across live TypeDB using chunked disjunctive `{ $k1 == ...; $k2 == ...; } or ...;` reads (`pair_chunk_size=50`) instead of N+1 per-record queries, tracking `read_tx_count`.
@@ -72,7 +85,7 @@ When importing OWL/OBO/SNOMED/UMLS concepts as ABox entities inside a TypeDB 3.x
 - **Immutable read-only storage:** In `--read-only` mode, `.sqlite`, `.sqlite-wal`, and `.sqlite-shm` remain byte-identical (verified by SHA-256) using a single temporary WAL copy (`1 × (size(.sqlite) + size(.sqlite-wal))`) for single-file `--triage-db` across `w=1, 4, 8`, and no `.shards/` directory is created.
 
 ### Confidence
-- **Automated suite:** **`97` pytest cases** (`92` offline `-m "not live"` + `5` `@pytest.mark.live` Docker TypeDB `3.14.1` tests) with real WAL-mode SQLite stores, real Multi-Shot Clingo + `clingexplaid`, and real `ProcessPoolExecutor` (`spawn`) worker pools — zero mocks on core engine, storage, or parallel paths.
+- **Automated suite:** **`98` pytest cases** (`93` offline `-m "not live"` + `5` `@pytest.mark.live` Docker TypeDB `3.14.1` tests) with real WAL-mode SQLite stores, real Multi-Shot Clingo + `clingexplaid`, and real `ProcessPoolExecutor` (`spawn`) worker pools — zero mocks on core engine, storage, or parallel paths.
 - **Worker-count & lifecycle parity:** Tests parametrised over `1`, `4`, and `8` workers verify identical results across proposal occurrence summing, exact cross-shard `top_blocking_dependencies` (no per-shard `200`-key cap), deterministic input-order DAG cycle rejection, cross-shard non-anchor `plays` bounds, sibling `as` role sums, single read-only WAL copy, 6-mode + 50/50 overlapping + deferred-then-accepted/rejected counts, and multi-run `w=1 ↔ 4 ↔ 8` shard consolidation with zero zombie resurrection.
 - **Engine alignment:** Verified live on TypeDB `3.14.1` (disjunctive pair `READ`, batched idempotent `put` with bisect fallback, biomedical end-to-end patch round-trip, and n-ary OWL import-trap commits) and backed by TypeDB `3.14.1` source citations for inherited `@card` intersection, `[SVL7]`, and `AllInstancesOfSiblingTypeOrSubtypes`.
 
@@ -188,7 +201,7 @@ verdict = gate.validate_batch(DeltaBatch("b1", [DeltaRecord.from_dict({...})]))
 
 ## Testing
 
-`97` total tests: `92` offline tests (`-m "not live"`) and `5` `@pytest.mark.live` Docker TypeDB `3.14.1` tests.
+`98` total tests: `93` offline tests (`-m "not live"`) and `5` `@pytest.mark.live` Docker TypeDB `3.14.1` tests.
 
 ```bash
 pytest -v
