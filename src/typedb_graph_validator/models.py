@@ -199,6 +199,8 @@ class GateVerdict:
     replayed_verdicts: list[TriagedRecord] = field(default_factory=list)
     accepted_count: int | None = None
     deferred_count: int | None = None
+    deferred_from_input_count: int | None = None
+    deferred_from_input_ids: set[str] = field(default_factory=set)
     replayed_count: int | None = None
     rejected_count: int | None = None
     quarantined_count: int | None = None
@@ -212,6 +214,14 @@ class GateVerdict:
     @property
     def total_deferred(self) -> int:
         return self.deferred_count if self.deferred_count is not None else len(self.deferred)
+
+    @property
+    def total_deferred_from_input(self) -> int:
+        if self.deferred_from_input_count is not None:
+            return self.deferred_from_input_count
+        if self.deferred_from_input_ids:
+            return len(self.deferred_from_input_ids)
+        return len(self.deferred)
 
     @property
     def total_replayed(self) -> int:
@@ -240,6 +250,7 @@ class GateVerdict:
             "counts": {
                 "accepted": self.total_accepted,
                 "deferred": self.total_deferred,
+                "deferred_from_input": self.total_deferred_from_input,
                 "quarantined": self.total_quarantined,
                 "schema_change_candidates": self.total_schema_candidates,
                 "rejected": self.total_rejected,

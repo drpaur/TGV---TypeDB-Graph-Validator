@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import sqlite3
@@ -20,6 +21,11 @@ from typedb_graph_validator.models import (
 _SQLITE_IN_CHUNK = 500
 
 
+def _rid_hash(rid: str) -> bytes:
+    """Return a compact 16-byte BLAKE2b digest for distinct ``record_id`` tracking."""
+    return hashlib.blake2b(str(rid).encode("utf-8"), digest_size=16).digest()
+
+
 class TriageStore(Protocol):
     """Persistence interface for known keys, deferred records, conflicts, rejects, and schema-gap proposals."""
 
@@ -32,6 +38,7 @@ class TriageStore(Protocol):
     def get_plays_counts(self, pairs: Iterable[tuple[str, str]]) -> dict[tuple[str, str], int]: ...
     def increment_plays_counts(self, increments: Iterable[tuple[str, str, int]]) -> None: ...
     def park_deferred(self, triaged: TriagedRecord) -> None: ...
+    def remove_deferred(self, record_ids: Iterable[str]) -> int: ...
     def pop_ready_for_keys(self, available_keys: Iterable[str]) -> list[DeltaRecord]: ...
     def flush_expired_deferred(self, reason: str = "unresolved_dependency_at_flush") -> list[TriagedRecord]: ...
     def top_blocking_dependencies(self, limit: int | None = 20) -> list[tuple[str, int]]: ...
@@ -106,7 +113,7 @@ class InMemoryTriageStore:
         self._unique_values: dict[tuple[str, str, str], str] = {}
         self._plays_counts: dict[tuple[str, str], int] = {}
         self._deferred: dict[str, TriagedRecord] = {}
-        self._deferred_count: int = 0
+        self._deferred_id_hashes: set[bytes] = set()
         self._dep_counts: dict[str, int] = {}
         self._deps_to_rec: dict[str, set[str]] = {}
         self._rec_to_deps: dict[str, set[str]] = {}
@@ -266,13 +273,16 @@ class InMemoryTriageStore:
             self._plays_counts[k] = self._plays_counts.get(k, 0) + int(delta)
 
     def park_deferred(self, triaged: TriagedRecord) -> None:
-        if not self.retain_records:
-            self._deferred_count += 1
-            for d in triaged.missing_deps:
-                if d not in self._known_keys:
-                    self._dep_counts[d] = self._dep_counts.get(d, 0) + 1
-            return
         rid = triaged.record.record_id
+        if not self.retain_records:
+            h = _rid_hash(rid)
+            is_new = h not in self._deferred_id_hashes
+            self._deferred_id_hashes.add(h)
+            if is_new:
+                for d in triaged.missing_deps:
+                    if d not in self._known_keys:
+                        self._dep_counts[d] = self._dep_counts.get(d, 0) + 1
+            return
         old_deps = self._rec_to_deps.pop(rid, set())
         for d in old_deps:
             s = self._deps_to_rec.get(d)
@@ -285,6 +295,28 @@ class InMemoryTriageStore:
         self._rec_to_deps[rid] = deps
         for d in deps:
             self._deps_to_rec.setdefault(d, set()).add(rid)
+
+    def remove_deferred(self, record_ids: Iterable[str]) -> int:
+        removed = 0
+        if not self.retain_records:
+            for rid in record_ids:
+                h = _rid_hash(rid)
+                if h in self._deferred_id_hashes:
+                    self._deferred_id_hashes.discard(h)
+                    removed += 1
+            return removed
+        for rid in record_ids:
+            if rid in self._deferred:
+                self._deferred.pop(rid, None)
+                removed += 1
+            old_deps = self._rec_to_deps.pop(rid, set())
+            for d in old_deps:
+                s = self._deps_to_rec.get(d)
+                if s:
+                    s.discard(rid)
+                    if not s:
+                        del self._deps_to_rec[d]
+        return removed
 
     def pop_ready_for_keys(self, available_keys: Iterable[str]) -> list[DeltaRecord]:
         out: list[DeltaRecord] = []
@@ -369,6 +401,7 @@ class InMemoryTriageStore:
             self._rejected.append(rej)
             flushed.append(rej)
         self._deferred.clear()
+        self._deferred_id_hashes.clear()
         self._deps_to_rec.clear()
         self._rec_to_deps.clear()
         return flushed
@@ -385,7 +418,7 @@ class InMemoryTriageStore:
             "dag_edges": len(self._dag_edges),
             "unique_values": len(self._unique_values),
             "plays_counts": len(self._plays_counts),
-            "deferred": len(self._deferred) if self.retain_records else self._deferred_count,
+            "deferred": len(self._deferred) if self.retain_records else len(self._deferred_id_hashes),
             "quarantined": len(self._quarantined) if self.retain_records else self._quarantined_count,
             "schema_candidates": len(self._schema_candidates) if self.retain_records else self._schema_candidates_count,
             "schema_gap_proposals": len(self._proposals),
@@ -469,6 +502,7 @@ class SQLiteTriageStore:
         self.retain_records = bool(retain_records)
         self._overlay: InMemoryTriageStore | None = None
         self._conn: sqlite3.Connection | None = None
+        self._has_deferred: bool = False
         if self.read_only:
             self._overlay = InMemoryTriageStore(retain_records=self.retain_records)
             if self.path.exists():
@@ -479,6 +513,9 @@ class SQLiteTriageStore:
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._init_schema()
+        self._has_deferred = bool(
+            self._conn.execute("SELECT 1 FROM deferred_records LIMIT 1").fetchone()
+        )
 
     def _hydrate_overlay_readonly(self) -> None:
         assert self._overlay is not None
@@ -913,7 +950,31 @@ class SQLiteTriageStore:
                 "INSERT OR IGNORE INTO deferred_deps (dep_key, record_id) VALUES (?, ?)",
                 [(d, rid) for d in rem_deps],
             )
+        self._has_deferred = True
         self._conn.commit()
+
+    def remove_deferred(self, record_ids: Iterable[str]) -> int:
+        if self._overlay is not None:
+            return self._overlay.remove_deferred(record_ids)
+        if not self._has_deferred:
+            return 0
+        rids = list({str(r) for r in record_ids if r})
+        if not rids:
+            return 0
+        assert self._conn is not None
+        removed = 0
+        for i in range(0, len(rids), _SQLITE_IN_CHUNK):
+            chunk = rids[i : i + _SQLITE_IN_CHUNK]
+            ph = ",".join("?" for _ in chunk)
+            self._conn.execute(f"DELETE FROM deferred_deps WHERE record_id IN ({ph})", chunk)
+            cur = self._conn.execute(f"DELETE FROM deferred_records WHERE record_id IN ({ph})", chunk)
+            removed += int(cur.rowcount or 0)
+        if removed:
+            self._conn.commit()
+            self._has_deferred = bool(
+                self._conn.execute("SELECT 1 FROM deferred_records LIMIT 1").fetchone()
+            )
+        return removed
 
     def pop_ready_for_keys(self, available_keys: Iterable[str]) -> list[DeltaRecord]:
         if self._overlay is not None:
@@ -1026,6 +1087,7 @@ class SQLiteTriageStore:
             flushed.append(rej)
         self._conn.execute("DELETE FROM deferred_deps")
         self._conn.execute("DELETE FROM deferred_records")
+        self._has_deferred = False
         self._conn.commit()
         return flushed
 

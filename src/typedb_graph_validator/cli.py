@@ -271,6 +271,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     agg.deferred_count = 0
                 else:
                     agg.deferred_count = pgate.remaining_deferred_count()
+                agg.deferred_from_input_count = pgate.deferred_from_input_count()
                 min_plays_rej = pgate.check_plays_lower_bounds()
                 if min_plays_rej:
                     agg.accepted_count = max(0, (agg.accepted_count or 0) - len(min_plays_rej))

@@ -308,6 +308,7 @@ class GraphValidationReport:
                 "input_records": int(self.verdict.stats.get("input_records", 0)),
                 "accepted": self.verdict.total_accepted,
                 "deferred": self.verdict.total_deferred,
+                "deferred_from_input": self.verdict.total_deferred_from_input,
                 "quarantined": self.verdict.total_quarantined,
                 "schema_change_candidates": self.verdict.total_schema_candidates,
                 "rejected": self.verdict.total_rejected,

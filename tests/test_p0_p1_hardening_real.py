@@ -1907,3 +1907,142 @@ def test_seed_deferred_records_persisted_in_shards_and_released_in_later_run(
     assert c3["deferred"] == 100
     after_run3_ids = _collect_shard_deferred_ids(shards_dir, workers)
     assert after_run3_ids == expected_new
+
+
+@pytest.mark.parametrize("workers", [1, 4, 8])
+def test_deferred_counts_six_modes_overlapping_and_readonly_immutability(
+    tmp_path: Path, workers: int
+) -> None:
+    import shutil
+
+    bp = tmp_path / f"def6_b_w{workers}.json"
+    bp.write_text(json.dumps(_make_deferred_seed_bundle()), encoding="utf-8")
+
+    seed_in = tmp_path / f"def6_seed_w{workers}.jsonl"
+    seed_in.write_text(
+        "\n".join(
+            json.dumps({"record_id": f"e{i}", "kind": "relation", "type": "edge", "roles": {"src": [f"n{i}"], "dst": [f"n{i + 100}"]}})
+            for i in range(100)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    diff_in = tmp_path / f"def6_diff_w{workers}.jsonl"
+    diff_in.write_text(
+        "\n".join(
+            json.dumps({"record_id": f"e_new_{i}", "kind": "relation", "type": "edge", "roles": {"src": [f"m{i}"], "dst": [f"m{i + 100}"]}})
+            for i in range(100)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    overlap_in = tmp_path / f"def6_ov_w{workers}.jsonl"
+    ov_recs = [
+        json.dumps({"record_id": f"e{i}", "kind": "relation", "type": "edge", "roles": {"src": [f"n{i}"], "dst": [f"n{i + 100}"]}})
+        for i in range(50)
+    ] + [
+        json.dumps({"record_id": f"e_new_{i}", "kind": "relation", "type": "edge", "roles": {"src": [f"m{i}"], "dst": [f"m{i + 100}"]}})
+        for i in range(50)
+    ]
+    overlap_in.write_text("\n".join(ov_recs) + "\n", encoding="utf-8")
+
+    seed_db = tmp_path / f"def6_seed_w{workers}.sqlite"
+    rep0 = tmp_path / f"def6_rep0_w{workers}.json"
+    assert tgv_main(["--policy-bundle", str(bp), "--ingest-jsonl", str(seed_in), "--triage-db", str(seed_db), "--workers", "1", "--format", "json", "--json-output", str(rep0), "--quiet"]) == 0
+
+    cases = [
+        ("WRITABLE_SAME_IDS", seed_in, [], False, 100, 100),
+        ("READONLY_SAME_IDS", seed_in, ["--read-only"], True, 100, 100),
+        ("READONLY_EXPORT_SAME_IDS", seed_in, ["--read-only", "--export-dir", str(tmp_path / f"exp_s_{workers}")], True, 100, 100),
+        ("WRITABLE_DIFF_IDS", diff_in, [], False, 200, 100),
+        ("READONLY_DIFF_IDS", diff_in, ["--read-only"], True, 200, 100),
+        ("READONLY_EXPORT_DIFF_IDS", diff_in, ["--read-only", "--export-dir", str(tmp_path / f"exp_d_{workers}")], True, 200, 100),
+        ("WRITABLE_OVERLAP_50_50", overlap_in, [], False, 150, 100),
+        ("READONLY_OVERLAP_50_50", overlap_in, ["--read-only"], True, 150, 100),
+        ("READONLY_EXPORT_OVERLAP_50_50", overlap_in, ["--read-only", "--export-dir", str(tmp_path / f"exp_o_{workers}")], True, 150, 100),
+    ]
+    for name, in_file, extra, is_ro, exp_def, exp_in_def in cases:
+        db = tmp_path / f"{name}_w{workers}.sqlite"
+        shutil.copy2(seed_db, db)
+        before_sha = _sha256(db)
+        out_j = tmp_path / f"{name}_w{workers}.json"
+        rc = tgv_main(["--policy-bundle", str(bp), "--ingest-jsonl", str(in_file), "--triage-db", str(db), "--workers", str(workers), "--format", "json", "--json-output", str(out_j), "--quiet"] + extra)
+        assert rc == 0, f"{name} w={workers}: rc={rc}"
+        c = json.loads(out_j.read_text(encoding="utf-8"))["counts"]
+        assert c["deferred"] == exp_def, f"{name} w={workers}: expected deferred={exp_def}, got {c}"
+        assert c["deferred_from_input"] == exp_in_def, f"{name} w={workers}: expected deferred_from_input={exp_in_def}, got {c}"
+        if is_ro:
+            assert _sha256(db) == before_sha, f"{name} w={workers}: seed DB modified in read-only mode"
+            assert not db.with_suffix(".shards").exists(), f"{name} w={workers}: .shards created in read-only mode"
+
+
+@pytest.mark.parametrize("workers", [1, 4, 8])
+def test_seed_deferred_resolved_in_input_no_longer_counts_as_deferred(
+    tmp_path: Path, workers: int
+) -> None:
+    import shutil
+
+    bp = tmp_path / f"resdef_b_w{workers}.json"
+    bp.write_text(json.dumps(_make_deferred_seed_bundle()), encoding="utf-8")
+
+    seed_in = tmp_path / f"resdef_seed_w{workers}.jsonl"
+    seed_in.write_text(
+        "\n".join(
+            json.dumps({"record_id": f"e{i}", "kind": "relation", "type": "edge", "roles": {"src": [f"n{i}"], "dst": [f"n{i + 10}"]}})
+            for i in range(10)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    seed_db = tmp_path / f"resdef_seed_w{workers}.sqlite"
+    rep0 = tmp_path / f"resdef_rep0_w{workers}.json"
+    assert tgv_main(["--policy-bundle", str(bp), "--ingest-jsonl", str(seed_in), "--triage-db", str(seed_db), "--workers", "1", "--format", "json", "--json-output", str(rep0), "--quiet"]) == 0
+
+    acc_in = tmp_path / f"resdef_acc_w{workers}.jsonl"
+    acc_in.write_text(
+        "\n".join(
+            [
+                json.dumps({"record_id": "node_0", "kind": "entity", "type": "node", "attrs": {"id": "n0"}}),
+                json.dumps({"record_id": "node_10", "kind": "entity", "type": "node", "attrs": {"id": "n10"}}),
+                json.dumps({"record_id": "e0", "kind": "relation", "type": "edge", "roles": {"src": ["n0"], "dst": ["n10"]}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rej_in = tmp_path / f"resdef_rej_w{workers}.jsonl"
+    rej_in.write_text(
+        json.dumps({"record_id": "e0", "kind": "relation", "type": "edge", "roles": {}}) + "\n",
+        encoding="utf-8",
+    )
+
+    for mode_tag, extra, is_ro in (
+        ("writable", [], False),
+        ("readonly", ["--read-only"], True),
+        ("readonly_exp", ["--read-only", "--export-dir", str(tmp_path / f"resdef_exp_{workers}")], True),
+    ):
+        db_acc = tmp_path / f"resdef_acc_{mode_tag}_w{workers}.sqlite"
+        shutil.copy2(seed_db, db_acc)
+        sha_before = _sha256(db_acc)
+        out_acc = tmp_path / f"resdef_acc_{mode_tag}_w{workers}.json"
+        rc_acc = tgv_main(["--policy-bundle", str(bp), "--ingest-jsonl", str(acc_in), "--triage-db", str(db_acc), "--workers", str(workers), "--format", "json", "--json-output", str(out_acc), "--quiet"] + extra)
+        assert rc_acc == 0
+        c_acc = json.loads(out_acc.read_text(encoding="utf-8"))["counts"]
+        assert c_acc["deferred"] == 9, f"acc {mode_tag} w={workers}: {c_acc}"
+        assert c_acc["deferred_from_input"] == 0, f"acc {mode_tag} w={workers}: {c_acc}"
+        assert c_acc["rejected"] == 0
+        if is_ro:
+            assert _sha256(db_acc) == sha_before
+
+        db_rej = tmp_path / f"resdef_rej_{mode_tag}_w{workers}.sqlite"
+        shutil.copy2(seed_db, db_rej)
+        sha_before_r = _sha256(db_rej)
+        out_rej = tmp_path / f"resdef_rej_{mode_tag}_w{workers}.json"
+        rc_rej = tgv_main(["--policy-bundle", str(bp), "--ingest-jsonl", str(rej_in), "--triage-db", str(db_rej), "--workers", str(workers), "--format", "json", "--json-output", str(out_rej), "--quiet"] + extra)
+        assert rc_rej == 1
+        c_rej = json.loads(out_rej.read_text(encoding="utf-8"))["counts"]
+        assert c_rej["rejected"] == 1
+        assert c_rej["deferred"] == 9, f"rej {mode_tag} w={workers}: {c_rej}"
+        assert c_rej["deferred_from_input"] == 0, f"rej {mode_tag} w={workers}: {c_rej}"
+        if is_ro:
+            assert _sha256(db_rej) == sha_before_r

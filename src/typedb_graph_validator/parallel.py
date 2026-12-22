@@ -27,7 +27,7 @@ from typedb_graph_validator.models import (
     TriageDisposition,
     TriagedRecord,
 )
-from typedb_graph_validator.store import InMemoryTriageStore, SQLiteTriageStore, _write_exports
+from typedb_graph_validator.store import InMemoryTriageStore, SQLiteTriageStore, _rid_hash, _write_exports
 
 # Per-worker persistent state (initialized once per OS process)
 _WORKER_GATE: DeltaGate | None = None
@@ -205,6 +205,12 @@ def _format_worker_verdict(
         if rid in _WORKER_SAMPLE_SEQS
     }
     rem_def = int(_WORKER_STORE.counts()["deferred"])
+    def_in_rids = sorted(verdict.deferred_from_input_ids)
+    res_rids = [
+        t.record.record_id
+        for b in (verdict.accepted, verdict.rejected, verdict.quarantined, verdict.schema_candidates)
+        for t in b
+    ]
     if compact_non_accept:
         return {
             "shard_id": _WORKER_SHARD_ID,
@@ -213,6 +219,8 @@ def _format_worker_verdict(
             "dag_accepted": dag_acc,
             "deferred": [],
             "deferred_count": len(verdict.deferred),
+            "deferred_from_input_rids": def_in_rids,
+            "resolved_rids": res_rids,
             "remaining_deferred": rem_def,
             "quarantined": [],
             "quarantined_count": len(verdict.quarantined),
@@ -245,6 +253,8 @@ def _format_worker_verdict(
         "dag_accepted": dag_acc,
         "deferred": [t.to_dict() for t in verdict.deferred],
         "deferred_count": len(verdict.deferred),
+        "deferred_from_input_rids": def_in_rids,
+        "resolved_rids": res_rids,
         "remaining_deferred": rem_def,
         "quarantined": [t.to_dict() for t in verdict.quarantined],
         "quarantined_count": len(verdict.quarantined),
@@ -327,6 +337,12 @@ def _worker_top_blocking(_unused: int) -> list[tuple[str, int]]:
     return _WORKER_STORE.top_blocking_dependencies(limit=None)
 
 
+def _worker_remove_deferred(rids: list[str]) -> int:
+    assert _WORKER_STORE is not None
+    _WORKER_STORE.remove_deferred(rids)
+    return int(_WORKER_STORE.counts()["deferred"])
+
+
 def _worker_flush_deferred(_unused: int) -> list[dict[str, Any]]:
     assert _WORKER_GATE is not None
     return [t.to_dict() for t in _WORKER_GATE.flush_deferred()]
@@ -393,6 +409,8 @@ class PartitionedDeltaGate:
         # In writable mode, skip re-merging into an already existing coordinator.sqlite so persisted state is preserved.
         seed_state: dict[str, Any] | None = None
         seed_deferred_by_shard: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        self._seed_deferred_shard: dict[str, int] = {}
+        self._input_deferred_hashes: set[bytes] = set()
         if seed_str is not None:
             seed_ro = SQLiteTriageStore(seed_str, read_only=True, retain_records=True)
             try:
@@ -404,6 +422,7 @@ class PartitionedDeltaGate:
                     self._fill_key_value(tr.record)
                     target_sid = _shard_for_key(_primary_anchor_key(tr.record), self.workers)
                     seed_deferred_by_shard[target_sid].append(tr.to_dict())
+                    self._seed_deferred_shard[tr.record.record_id] = target_sid
             finally:
                 seed_ro.close()
         og = bundle.owl_import_guards or bundle.rbox_rules.get("owl_import_guards") or {}
@@ -497,6 +516,37 @@ class PartitionedDeltaGate:
     def remaining_deferred_count(self) -> int:
         """Return the exact current count of parked deferred records across all shards."""
         return sum(self._worker_deferred.values())
+
+    def deferred_from_input_count(self) -> int:
+        """Return the count of distinct ``record_id``s deferred from the current input stream."""
+        return len(self._input_deferred_hashes)
+
+    def _remove_resolved_deferred(self, rids: list[str]) -> None:
+        if not rids or not any(self._worker_deferred.values()):
+            return
+        uniq = list(dict.fromkeys(rids))
+        futs = [
+            (sid, self._pools[sid].submit(_worker_remove_deferred, uniq))
+            for sid in range(self.workers)
+            if self._worker_deferred.get(sid, 0) > 0
+        ]
+        for sid, fut in futs:
+            self._worker_deferred[sid] = int(fut.result())
+
+    def _track_shard_deferred_and_resolved(self, res: dict[str, Any], resolved_rids: list[str]) -> None:
+        sid = int(res["shard_id"])
+        for rid in res.get("deferred_from_input_rids") or ():
+            self._input_deferred_hashes.add(_rid_hash(rid))
+            old_sid = self._seed_deferred_shard.get(rid)
+            if old_sid is not None and old_sid != sid and self._worker_deferred.get(old_sid, 0) > 0:
+                fut = self._pools[old_sid].submit(_worker_remove_deferred, [rid])
+                self._worker_deferred[old_sid] = int(fut.result())
+            self._seed_deferred_shard[rid] = sid
+        res_list = res.get("resolved_rids") or ()
+        if res_list:
+            resolved_rids.extend(res_list)
+            for rid in res_list:
+                self._seed_deferred_shard.pop(rid, None)
 
     def _record_shard_snapshots(self, res: dict[str, Any]) -> None:
         sid = int(res["shard_id"])
@@ -845,6 +895,7 @@ class PartitionedDeltaGate:
         entities = [(base_seq + i, r) for i, r in enumerate(batch.records) if r.kind == "entity"]
         relations = [(base_seq + i, r) for i, r in enumerate(batch.records) if r.kind == "relation"]
         mus_errors: list[str] = []
+        resolved_rids: list[str] = []
 
         # Stage 1: Partition entities across persistent workers
         if entities:
@@ -861,6 +912,7 @@ class PartitionedDeltaGate:
                 seq_by_shard=ent_seqs,
             ):
                 self._worker_deferred[int(res["shard_id"])] = int(res["remaining_deferred"])
+                self._track_shard_deferred_and_resolved(res, resolved_rids)
                 if res.get("mus_errors"):
                     mus_errors.extend(res["mus_errors"])
                 for k, tname in res["accepted_keys"]:
@@ -904,6 +956,7 @@ class PartitionedDeltaGate:
                 seq_by_shard=rel_seqs,
             ):
                 self._worker_deferred[int(res["shard_id"])] = int(res["remaining_deferred"])
+                self._track_shard_deferred_and_resolved(res, resolved_rids)
                 if res.get("mus_errors"):
                     mus_errors.extend(res["mus_errors"])
                 for k, tname in res["accepted_keys"]:
@@ -933,6 +986,8 @@ class PartitionedDeltaGate:
                     self._all_quarantined.extend(q_items)
                     self._all_rejected.extend(r_items)
                 self._record_shard_snapshots(res)
+
+        self._remove_resolved_deferred(resolved_rids)
 
         # Cross-shard replay for deferred records unblocked by keys accepted in other shards!
         self._run_cross_shard_replay(
@@ -1118,6 +1173,7 @@ class PartitionedDeltaGate:
         rej_summaries: list[tuple[Any, ...]] = []
         q_summaries: list[tuple[Any, ...]] = []
         mus_errors: list[str] = []
+        resolved_rids: list[str] = []
 
         if ent_shards:
             for res in self._broadcast_raw_lines(
@@ -1128,6 +1184,7 @@ class PartitionedDeltaGate:
                 seq_by_shard=ent_seqs,
             ):
                 self._worker_deferred[int(res["shard_id"])] = int(res["remaining_deferred"])
+                self._track_shard_deferred_and_resolved(res, resolved_rids)
                 if res.get("mus_errors"):
                     mus_errors.extend(res["mus_errors"])
                 for k, tname in res["accepted_keys"]:
@@ -1173,6 +1230,7 @@ class PartitionedDeltaGate:
                 seq_by_shard=rel_seqs,
             ):
                 self._worker_deferred[int(res["shard_id"])] = int(res["remaining_deferred"])
+                self._track_shard_deferred_and_resolved(res, resolved_rids)
                 if res.get("mus_errors"):
                     mus_errors.extend(res["mus_errors"])
                 for k, tname in res["accepted_keys"]:
@@ -1210,6 +1268,8 @@ class PartitionedDeltaGate:
                         self._all_quarantined.extend(q_items)
                         self._all_rejected.extend(r_items)
                 self._record_shard_snapshots(res)
+
+        self._remove_resolved_deferred(resolved_rids)
 
         # Cross-shard replay for deferred records unblocked by keys accepted in other shards!
         self._run_cross_shard_replay(

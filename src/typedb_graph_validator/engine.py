@@ -2520,6 +2520,19 @@ class DeltaGate:
         ):
             self.fetcher.record_committed(accepted_recs)
 
+        if replay_depth == 0:
+            verdict.deferred_from_input_ids = {tr.record.record_id for tr in verdict.deferred}
+
+        # Remove any previously deferred record_ids resolved (accepted/rejected/quarantined/candidate) in this call
+        # BEFORE auto-replay so a resolved seed record is neither double-replayed nor counted as deferred.
+        resolved_rids = [
+            tr.record.record_id
+            for bucket in (verdict.accepted, verdict.rejected, verdict.quarantined, verdict.schema_candidates)
+            for tr in bucket
+        ]
+        if resolved_rids and hasattr(self.store, "remove_deferred"):
+            self.store.remove_deferred(resolved_rids)
+
         if newly_accepted_keys and replay_depth < self.max_replay_depth and not self.read_only:
             ready_recs = self.store.pop_ready_for_keys([k for k, _ in newly_accepted_keys])
             if ready_recs:
@@ -2673,11 +2686,15 @@ def run_graph_validation(
     total_committed = 0
     commit_errors: list[tuple[str, str]] = []
     all_mus_errors: list[str] = []
+    input_deferred_hashes: set[bytes] = set()
+    from typedb_graph_validator.store import _rid_hash
 
     for batch in iter_jsonl_batches(jsonl_path, batch_size=batch_size):
         batches_processed += 1
         total_input += len(batch.records)
         v = gate.validate_batch(batch)
+        for rid in v.deferred_from_input_ids:
+            input_deferred_hashes.add(_rid_hash(rid))
         total_neighbors += int(v.stats.get("db_neighbors_fetched", 0))
         if v.stats.get("mus_errors"):
             all_mus_errors.extend(v.stats["mus_errors"])
@@ -2726,6 +2743,7 @@ def run_graph_validation(
                 )
         else:
             agg.deferred_count = still_deferred
+    agg.deferred_from_input_count = len(input_deferred_hashes)
 
     min_plays_rej = gate.check_plays_lower_bounds()
     if min_plays_rej:
