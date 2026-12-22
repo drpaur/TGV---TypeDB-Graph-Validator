@@ -653,9 +653,50 @@ class SQLiteTriageStore:
                 PRIMARY KEY (player_key, record_id)
             );
             CREATE INDEX IF NOT EXISTS idx_owl_guard_players_key ON owl_guard_edge_players(player_key);
+            CREATE TABLE IF NOT EXISTS shard_meta (
+                key TEXT PRIMARY KEY,
+                val TEXT NOT NULL
+            );
             """
         )
         self._conn.commit()
+
+    def get_meta(self, key: str) -> str | None:
+        if self._overlay is not None:
+            return None
+        assert self._conn is not None
+        row = self._conn.execute("SELECT val FROM shard_meta WHERE key = ?", (str(key),)).fetchone()
+        return str(row[0]) if row is not None else None
+
+    def set_meta(self, key: str, val: str) -> None:
+        if self._overlay is not None:
+            return
+        assert self._conn is not None
+        self._conn.execute(
+            "INSERT OR REPLACE INTO shard_meta (key, val) VALUES (?, ?)",
+            (str(key), str(val)),
+        )
+        self._conn.commit()
+
+    def replace_state_from(self, src: InMemoryTriageStore) -> None:
+        """Merge non-deferred state and replace all deferred rows with ``src._deferred``."""
+        self.merge_state_from(src)
+        if self._overlay is not None:
+            self._overlay._deferred.clear()
+            self._overlay._deferred_id_hashes.clear()
+            self._overlay._rec_to_deps.clear()
+            self._overlay._deps_to_rec.clear()
+            self._overlay._dep_counts.clear()
+            for tr in src._deferred.values():
+                self._overlay.park_deferred(tr)
+            return
+        assert self._conn is not None
+        self._conn.execute("DELETE FROM deferred_deps")
+        self._conn.execute("DELETE FROM deferred_records")
+        self._has_deferred = False
+        self._conn.commit()
+        for tr in src._deferred.values():
+            self.park_deferred(tr)
 
     def record_known_keys(self, entries: Iterable[tuple[str, str]]) -> None:
         if self._overlay is not None:
@@ -1257,3 +1298,24 @@ class SQLiteTriageStore:
                     pass
             self._conn.close()
             self._conn = None
+
+
+def load_consolidated_shards_state(shards_dir: str | Path) -> InMemoryTriageStore:
+    """Read ``coordinator.sqlite`` and all ``shard_*.sqlite`` files read-only into one in-memory store."""
+    sdir = Path(shards_dir)
+    merged = InMemoryTriageStore(retain_records=True)
+    db_files: list[Path] = []
+    coord = sdir / "coordinator.sqlite"
+    if coord.exists():
+        db_files.append(coord)
+    db_files.extend(sorted(sdir.glob("shard_*.sqlite")))
+    for dbp in db_files:
+        ro = SQLiteTriageStore(dbp, read_only=True, retain_records=True)
+        try:
+            assert ro._overlay is not None
+            merged.merge_state_from(ro._overlay)
+            for tr in ro._overlay._deferred.values():
+                merged.park_deferred(tr)
+        finally:
+            ro.close()
+    return merged

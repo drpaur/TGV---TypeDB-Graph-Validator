@@ -27,7 +27,13 @@ from typedb_graph_validator.models import (
     TriageDisposition,
     TriagedRecord,
 )
-from typedb_graph_validator.store import InMemoryTriageStore, SQLiteTriageStore, _rid_hash, _write_exports
+from typedb_graph_validator.store import (
+    InMemoryTriageStore,
+    SQLiteTriageStore,
+    _rid_hash,
+    _write_exports,
+    load_consolidated_shards_state,
+)
 
 # Per-worker persistent state (initialized once per OS process)
 _WORKER_GATE: DeltaGate | None = None
@@ -116,6 +122,7 @@ def _init_worker(
     plays_guarded_rels: set[str] | None = None,
     plays_min_types: set[str] | None = None,
     seed_deferred: list[dict[str, Any]] | None = None,
+    ignore_existing_shard_file: bool = False,
 ) -> None:
     """Initialize a persistent worker process bound 1-to-1 to shard ``sid``."""
     global _WORKER_GATE, _WORKER_STORE, _WORKER_SHARD_ID, _WORKER_ACYCLIC_TYPES, _WORKER_PLAYABLE_TYPES, _WORKER_PLAYS_GUARDED_RELS, _WORKER_PLAYS_MIN_TYPES, _WORKER_SAMPLE_SEQS
@@ -132,7 +139,7 @@ def _init_worker(
     bundle.effective_plays_max_cards = {}
     bundle.effective_plays_min_cards = {}
     shard_existed = False
-    if shard_db_base is not None:
+    if shard_db_base is not None and not ignore_existing_shard_file:
         shard_path = Path(shard_db_base) / f"shard_{_WORKER_SHARD_ID}.sqlite"
         shard_existed = shard_path.exists()
         _WORKER_STORE = SQLiteTriageStore(shard_path, read_only=read_only, retain_records=retain_records)
@@ -405,26 +412,50 @@ class PartitionedDeltaGate:
             )
         else:
             self._coord_store = InMemoryTriageStore(retain_records=self._retain_records)
-        # Hydrate single-file seed DB ONCE in the coordinator (1 WAL temp copy total, closed before spawning workers!).
-        # In writable mode, skip re-merging into an already existing coordinator.sqlite so persisted state is preserved.
+        # Hydrate single-file seed DB ONCE when shards do not yet exist (1 WAL temp copy total, closed before spawning!).
+        # Once coordinator.sqlite exists, shards are authoritative — never re-read the stale root seed DB.
         seed_state: dict[str, Any] | None = None
         seed_deferred_by_shard: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        ignore_existing_shard_file = False
         self._seed_deferred_shard: dict[str, int] = {}
         self._input_deferred_hashes: set[bytes] = set()
-        if seed_str is not None:
-            seed_ro = SQLiteTriageStore(seed_str, read_only=True, retain_records=True)
-            try:
-                assert seed_ro._overlay is not None
-                if self.read_only or not coord_existed:
+        if not coord_existed:
+            if seed_str is not None:
+                seed_ro = SQLiteTriageStore(seed_str, read_only=True, retain_records=True)
+                try:
+                    assert seed_ro._overlay is not None
                     self._coord_store.merge_state_from(seed_ro._overlay)
-                seed_state = seed_ro._overlay.export_seed_state()
-                for tr in seed_ro._overlay._deferred.values():
+                    seed_state = seed_ro._overlay.export_seed_state()
+                    for tr in seed_ro._overlay._deferred.values():
+                        self._fill_key_value(tr.record)
+                        target_sid = _shard_for_key(_primary_anchor_key(tr.record), self.workers)
+                        seed_deferred_by_shard[target_sid].append(tr.to_dict())
+                        self._seed_deferred_shard[tr.record.record_id] = target_sid
+                finally:
+                    seed_ro.close()
+            if not self.read_only and isinstance(self._coord_store, SQLiteTriageStore):
+                self._coord_store.set_meta("workers", str(self.workers))
+        elif self.triage_dir is not None:
+            meta_w = self._coord_store.get_meta("workers") if isinstance(self._coord_store, SQLiteTriageStore) else None
+            if meta_w is not None:
+                prev_workers = int(meta_w)
+            else:
+                prev_workers = len(list(self.triage_dir.glob("shard_*.sqlite")))
+            if prev_workers != self.workers:
+                merged = load_consolidated_shards_state(self.triage_dir)
+                seed_state = merged.export_seed_state()
+                for tr in merged._deferred.values():
                     self._fill_key_value(tr.record)
                     target_sid = _shard_for_key(_primary_anchor_key(tr.record), self.workers)
                     seed_deferred_by_shard[target_sid].append(tr.to_dict())
                     self._seed_deferred_shard[tr.record.record_id] = target_sid
-            finally:
-                seed_ro.close()
+                if not self.read_only:
+                    for old_p in list(self.triage_dir.glob("shard_*.sqlite*")):
+                        old_p.unlink(missing_ok=True)
+                    if isinstance(self._coord_store, SQLiteTriageStore):
+                        self._coord_store.set_meta("workers", str(self.workers))
+                else:
+                    ignore_existing_shard_file = True
         og = bundle.owl_import_guards or bundle.rbox_rules.get("owl_import_guards") or {}
         self._allow_reflexive_rels: frozenset[str] = frozenset(
             str(r) for r in (og.get("allow_reflexive_relations") or ())
@@ -504,12 +535,14 @@ class PartitionedDeltaGate:
                     plays_guarded_rels,
                     plays_min_types,
                     seed_deferred_by_shard.get(sid),
+                    ignore_existing_shard_file,
                 ),
             )
             for sid in range(self.workers)
         ]
         self._key_log: list[tuple[str, str]] = []
         self._worker_cursor: dict[int, int] = {sid: 0 for sid in range(self.workers)}
+        self._worker_replay_cursor: dict[int, int] = {sid: 0 for sid in range(self.workers)}
         def_futs = [self._pools[sid].submit(_worker_deferred_count, sid) for sid in range(self.workers)]
         self._worker_deferred: dict[int, int] = {sid: int(def_futs[sid].result()) for sid in range(self.workers)}
 
@@ -783,11 +816,12 @@ class PartitionedDeltaGate:
             for sid in range(self.workers):
                 if self._worker_deferred.get(sid, 0) <= 0:
                     continue
-                cur = self._worker_cursor[sid]
+                cur = self._worker_replay_cursor[sid]
                 if cur >= log_len:
                     continue
                 delta = self._key_log[cur:log_len]
-                self._worker_cursor[sid] = log_len
+                self._worker_replay_cursor[sid] = log_len
+                self._worker_cursor[sid] = max(self._worker_cursor[sid], log_len)
                 futs.append(
                     self._pools[sid].submit(
                         _worker_replay_delta,

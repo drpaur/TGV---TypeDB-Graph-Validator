@@ -2046,3 +2046,78 @@ def test_seed_deferred_resolved_in_input_no_longer_counts_as_deferred(
         assert c_rej["deferred_from_input"] == 0, f"rej {mode_tag} w={workers}: {c_rej}"
         if is_ro:
             assert _sha256(db_rej) == sha_before_r
+
+
+def test_released_or_rejected_seed_records_never_resurrect_across_worker_changes(
+    tmp_path: Path,
+) -> None:
+    bp = tmp_path / "zombie_b.json"
+    bp.write_text(json.dumps(_make_deferred_seed_bundle()), encoding="utf-8")
+
+    in_r1 = tmp_path / "r1_seed.jsonl"
+    in_r1.write_text(
+        "\n".join(
+            json.dumps({"record_id": f"e{i}", "kind": "relation", "type": "edge", "roles": {"src": [f"n{i}"], "dst": [f"n{i + 100}"]}})
+            for i in range(100)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    in_r2 = tmp_path / "r2_new.jsonl"
+    in_r2.write_text(
+        "\n".join(
+            json.dumps({"record_id": f"e_new_{i}", "kind": "relation", "type": "edge", "roles": {"src": [f"m{i}"], "dst": [f"m{i + 100}"]}})
+            for i in range(100)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    in_r3_release_all = tmp_path / "r3_release_all.jsonl"
+    in_r3_release_all.write_text(
+        "\n".join(
+            [json.dumps({"record_id": f"node_n_{i}", "kind": "entity", "type": "node", "attrs": {"id": f"n{i}"}}) for i in range(200)]
+            + [json.dumps({"record_id": f"node_m_{i}", "kind": "entity", "type": "node", "attrs": {"id": f"m{i}"}}) for i in range(200)]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    in_r3_rej10 = tmp_path / "r3_rej10.jsonl"
+    in_r3_rej10.write_text(
+        "\n".join(
+            [json.dumps({"record_id": f"e{i}", "kind": "relation", "type": "edge", "roles": {}}) for i in range(10)]
+            + [json.dumps({"record_id": f"node_n_{i}", "kind": "entity", "type": "node", "attrs": {"id": f"n{i}"}}) for i in range(10, 100)]
+            + [json.dumps({"record_id": f"node_n_{i + 100}", "kind": "entity", "type": "node", "attrs": {"id": f"n{i + 100}"}}) for i in range(10, 100)]
+            + [json.dumps({"record_id": f"node_m_{i}", "kind": "entity", "type": "node", "attrs": {"id": f"m{i}"}}) for i in range(200)]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    in_r4 = tmp_path / "r4_unrelated.jsonl"
+    in_r4.write_text(
+        json.dumps({"record_id": "unrel_1", "kind": "entity", "type": "node", "attrs": {"id": "U1"}}) + "\n",
+        encoding="utf-8",
+    )
+
+    def _run(db: Path, inp: Path, w: int, out: Path) -> tuple[int, dict]:
+        rc = tgv_main(["--policy-bundle", str(bp), "--ingest-jsonl", str(inp), "--triage-db", str(db), "--workers", str(w), "--format", "json", "--json-output", str(out), "--quiet"])
+        return rc, json.loads(out.read_text(encoding="utf-8"))["counts"]
+
+    # Scenario A: Release all 200 in R3, then R4 with w=4, 8, 1
+    for r4_w in (4, 8, 1):
+        db = tmp_path / f"rel_r4w{r4_w}.sqlite"
+        assert _run(db, in_r1, 1, tmp_path / f"rel_{r4_w}_r1.json")[0] == 0
+        assert _run(db, in_r2, 4, tmp_path / f"rel_{r4_w}_r2.json")[0] == 0
+        rc3, c3 = _run(db, in_r3_release_all, 4, tmp_path / f"rel_{r4_w}_r3.json")
+        assert rc3 == 0 and c3["deferred"] == 0 and c3["replayed"] == 200 and c3["accepted"] == 600, f"rel R3 r4_w={r4_w}: {c3}"
+        rc4, c4 = _run(db, in_r4, r4_w, tmp_path / f"rel_{r4_w}_r4.json")
+        assert rc4 == 0 and c4["deferred"] == 0 and c4["replayed"] == 0 and c4["accepted"] == 1 and c4["deferred_from_input"] == 0, f"rel R4 r4_w={r4_w}: {c4}"
+
+    # Scenario B: Reject 10 seed records + release remaining 190 in R3, then R4 with w=4, 8, 1
+    for r4_w in (4, 8, 1):
+        db = tmp_path / f"rej_r4w{r4_w}.sqlite"
+        assert _run(db, in_r1, 1, tmp_path / f"rej_{r4_w}_r1.json")[0] == 0
+        assert _run(db, in_r2, 4, tmp_path / f"rej_{r4_w}_r2.json")[0] == 0
+        rc3, c3 = _run(db, in_r3_rej10, 4, tmp_path / f"rej_{r4_w}_r3.json")
+        assert rc3 == 1 and c3["rejected"] == 10 and c3["replayed"] == 190 and c3["deferred"] == 0, f"rej R3 r4_w={r4_w}: {c3}"
+        rc4, c4 = _run(db, in_r4, r4_w, tmp_path / f"rej_{r4_w}_r4.json")
+        assert rc4 == 0 and c4["deferred"] == 0 and c4["replayed"] == 0 and c4["rejected"] == 0 and c4["accepted"] == 1 and c4["deferred_from_input"] == 0, f"rej R4 r4_w={r4_w}: {c4}"

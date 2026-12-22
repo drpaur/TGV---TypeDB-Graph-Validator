@@ -325,7 +325,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pgate.close()
         else:
             if args.triage_db:
-                store = SQLiteTriageStore(args.triage_db, read_only=bool(args.read_only), retain_records=retain_records)
+                shards_dir = Path(args.triage_db).with_suffix(".shards")
+                if (shards_dir / "coordinator.sqlite").exists():
+                    import shutil
+                    from typedb_graph_validator.store import InMemoryTriageStore, load_consolidated_shards_state
+
+                    merged = load_consolidated_shards_state(shards_dir)
+                    if bool(args.read_only):
+                        store = InMemoryTriageStore(retain_records=retain_records)
+                        store.merge_state_from(merged)
+                        for tr in merged._deferred.values():
+                            store.park_deferred(tr)
+                    else:
+                        store = SQLiteTriageStore(args.triage_db, read_only=False, retain_records=retain_records)
+                        store.replace_state_from(merged)
+                        shutil.rmtree(shards_dir)
+                else:
+                    store = SQLiteTriageStore(args.triage_db, read_only=bool(args.read_only), retain_records=retain_records)
             elif bool(args.read_only) and args.export_dir is None:
                 from typedb_graph_validator.store import InMemoryTriageStore
 
