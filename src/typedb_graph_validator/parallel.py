@@ -115,6 +115,7 @@ def _init_worker(
     retain_records: bool = True,
     plays_guarded_rels: set[str] | None = None,
     plays_min_types: set[str] | None = None,
+    seed_deferred: list[dict[str, Any]] | None = None,
 ) -> None:
     """Initialize a persistent worker process bound 1-to-1 to shard ``sid``."""
     global _WORKER_GATE, _WORKER_STORE, _WORKER_SHARD_ID, _WORKER_ACYCLIC_TYPES, _WORKER_PLAYABLE_TYPES, _WORKER_PLAYS_GUARDED_RELS, _WORKER_PLAYS_MIN_TYPES, _WORKER_SAMPLE_SEQS
@@ -139,6 +140,9 @@ def _init_worker(
         _WORKER_STORE = InMemoryTriageStore(retain_records=retain_records)
     if seed_state is not None and (read_only or not shard_existed):
         _WORKER_STORE.merge_seed_state(seed_state)
+    if seed_deferred and (read_only or not shard_existed):
+        for td in seed_deferred:
+            _WORKER_STORE.park_deferred(_reconstruct_triaged(td))
     fetcher = InMemoryNeighborhoodFetcher()
     _WORKER_GATE = DeltaGate(bundle, store=_WORKER_STORE, fetcher=fetcher, read_only=read_only)
 
@@ -388,13 +392,18 @@ class PartitionedDeltaGate:
         # Hydrate single-file seed DB ONCE in the coordinator (1 WAL temp copy total, closed before spawning workers!).
         # In writable mode, skip re-merging into an already existing coordinator.sqlite so persisted state is preserved.
         seed_state: dict[str, Any] | None = None
+        seed_deferred_by_shard: dict[int, list[dict[str, Any]]] = defaultdict(list)
         if seed_str is not None:
-            seed_ro = SQLiteTriageStore(seed_str, read_only=True, retain_records=self._retain_records)
+            seed_ro = SQLiteTriageStore(seed_str, read_only=True, retain_records=True)
             try:
                 assert seed_ro._overlay is not None
                 if self.read_only or not coord_existed:
                     self._coord_store.merge_state_from(seed_ro._overlay)
                 seed_state = seed_ro._overlay.export_seed_state()
+                for tr in seed_ro._overlay._deferred.values():
+                    self._fill_key_value(tr.record)
+                    target_sid = _shard_for_key(_primary_anchor_key(tr.record), self.workers)
+                    seed_deferred_by_shard[target_sid].append(tr.to_dict())
             finally:
                 seed_ro.close()
         og = bundle.owl_import_guards or bundle.rbox_rules.get("owl_import_guards") or {}
@@ -475,6 +484,7 @@ class PartitionedDeltaGate:
                     self._retain_records,
                     plays_guarded_rels,
                     plays_min_types,
+                    seed_deferred_by_shard.get(sid),
                 ),
             )
             for sid in range(self.workers)

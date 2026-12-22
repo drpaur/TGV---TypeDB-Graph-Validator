@@ -1804,3 +1804,106 @@ def test_abweichung5_narrowing_widening_mutation_sensitive_and_owns_defaults(
     assert rep["counts"]["schema_change_candidates"] == 1
     assert rep["counts"]["rejected"] == 2
     assert any(p["signature"] == "card_upper_exceeded:base:title" for p in rep["schema_gap_proposals"])
+
+
+def _make_deferred_seed_bundle() -> dict:
+    return {
+        "schema_hash": "deferred_seed_fp",
+        "types": {
+            "id": {"kind": "attribute", "value_type": "string", "abstract": False},
+            "node": {"kind": "entity", "abstract": False},
+            "edge": {"kind": "relation", "abstract": False},
+        },
+        "key_attrs": {"node": ["id"]},
+        "effective_owns": {"node": {"id": {"card": "1..1", "min_card": 1, "max_card": 1, "key": True}}},
+        "effective_roles": {
+            "edge": {
+                "src": {"min_card": 1, "max_card": 1, "allowed_players": ["node"]},
+                "dst": {"min_card": 1, "max_card": 1, "allowed_players": ["node"]},
+            }
+        },
+        "attribute_projection": {"categorical": [], "presence_only": ["id"], "numeric": []},
+    }
+
+
+def _collect_shard_deferred_ids(shards_dir: Path, workers: int) -> set[str]:
+    import sqlite3
+
+    out: set[str] = set()
+    for sid in range(workers):
+        sp = shards_dir / f"shard_{sid}.sqlite"
+        if not sp.exists():
+            continue
+        conn = sqlite3.connect(str(sp))
+        try:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "deferred_records" in tables:
+                for (rid,) in conn.execute("SELECT record_id FROM deferred_records").fetchall():
+                    out.add(str(rid))
+        finally:
+            conn.close()
+    return out
+
+
+@pytest.mark.parametrize("workers", [4, 8])
+def test_seed_deferred_records_persisted_in_shards_and_released_in_later_run(
+    tmp_path: Path, workers: int
+) -> None:
+    bp = tmp_path / f"seed_def_b_w{workers}.json"
+    bp.write_text(json.dumps(_make_deferred_seed_bundle()), encoding="utf-8")
+
+    seed_in = tmp_path / f"seed_e_w{workers}.jsonl"
+    seed_in.write_text(
+        "\n".join(
+            json.dumps({"record_id": f"e{i}", "kind": "relation", "type": "edge", "roles": {"src": [f"n{i}"], "dst": [f"n{i + 100}"]}})
+            for i in range(100)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    diff_in = tmp_path / f"diff_e_w{workers}.jsonl"
+    diff_in.write_text(
+        "\n".join(
+            json.dumps({"record_id": f"e_new_{i}", "kind": "relation", "type": "edge", "roles": {"src": [f"m{i}"], "dst": [f"m{i + 100}"]}})
+            for i in range(100)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    nodes_in = tmp_path / f"nodes_w{workers}.jsonl"
+    nodes_in.write_text(
+        "\n".join(
+            json.dumps({"record_id": f"node_{i}", "kind": "entity", "type": "node", "attrs": {"id": f"n{i}"}})
+            for i in range(200)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    db = tmp_path / f"triage_w{workers}.sqlite"
+    rep1 = tmp_path / f"rep1_w{workers}.json"
+    rc1 = tgv_main(["--policy-bundle", str(bp), "--ingest-jsonl", str(seed_in), "--triage-db", str(db), "--workers", "1", "--format", "json", "--json-output", str(rep1), "--quiet"])
+    assert rc1 == 0
+
+    rep2 = tmp_path / f"rep2_w{workers}.json"
+    rc2 = tgv_main(["--policy-bundle", str(bp), "--ingest-jsonl", str(diff_in), "--triage-db", str(db), "--workers", str(workers), "--format", "json", "--json-output", str(rep2), "--quiet"])
+    assert rc2 == 0
+
+    shards_dir = db.with_suffix(".shards")
+    after_run2_ids = _collect_shard_deferred_ids(shards_dir, workers)
+    expected_seed = {f"e{i}" for i in range(100)}
+    expected_new = {f"e_new_{i}" for i in range(100)}
+    assert after_run2_ids == expected_seed | expected_new, (
+        f"expected 100 seed + 100 new deferred rows in shards, got "
+        f"seed={len(after_run2_ids & expected_seed)}, new={len(after_run2_ids & expected_new)}"
+    )
+
+    rep3 = tmp_path / f"rep3_w{workers}.json"
+    rc3 = tgv_main(["--policy-bundle", str(bp), "--ingest-jsonl", str(nodes_in), "--triage-db", str(db), "--workers", str(workers), "--format", "json", "--json-output", str(rep3), "--quiet"])
+    assert rc3 == 0
+    c3 = json.loads(rep3.read_text(encoding="utf-8"))["counts"]
+    assert c3["replayed"] == 100
+    assert c3["accepted"] == 300
+    assert c3["deferred"] == 100
+    after_run3_ids = _collect_shard_deferred_ids(shards_dir, workers)
+    assert after_run3_ids == expected_new
