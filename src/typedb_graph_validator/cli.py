@@ -53,7 +53,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--workers",
         type=int,
         default=1,
-        help="Number of anchor-key partitioned OS worker processes via ProcessPoolExecutor (default: 1).",
+        help="Number of anchor-key partitioned OS worker processes via ProcessPoolExecutor (default: 1; cannot be combined with --commit-live).",
     )
     parser.add_argument(
         "--write-batch-size",
@@ -170,6 +170,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("--read-only cannot be combined with --commit-live.")
         if args.read_only and args.flush_deferred:
             raise ValueError("--read-only cannot be combined with --flush-deferred.")
+        if args.workers > 1 and args.commit_live:
+            raise ValueError("--workers > 1 cannot be combined with --commit-live.")
         bundle = load_policy_bundle(args.policy_bundle)
         if args.commit_live or args.verify_live_schema:
             validate_port(args.port)

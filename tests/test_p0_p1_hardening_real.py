@@ -48,6 +48,29 @@ def test_p0_1_readonly_cli_rejects_commit_and_flush(tmp_path: Path) -> None:
     assert tgv_main(["--policy-bundle", str(TRAP_BUNDLE_PATH), "--ingest-jsonl", str(stream), "--read-only", "--flush-deferred", "--quiet"]) == 2
 
 
+def test_cli_rejects_workers_gt_1_with_commit_live(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    stream = tmp_path / "in.jsonl"
+    stream.write_text(
+        json.dumps({"id": "d1", "kind": "entity", "type": "drug", "attrs": {"entity_id": "D1", "label": "Drug 1"}}) + "\n",
+        encoding="utf-8",
+    )
+    rc = tgv_main(
+        [
+            "--policy-bundle",
+            str(BIO_BUNDLE_PATH),
+            "--ingest-jsonl",
+            str(stream),
+            "--workers",
+            "4",
+            "--commit-live",
+            "--quiet",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "--workers > 1 cannot be combined with --commit-live." in captured.err
+
+
 def test_p0_1_readonly_no_auto_replay_counterproof(tmp_path: Path) -> None:
     bundle = _clone(TRAP_BUNDLE_PATH)
     records = [
