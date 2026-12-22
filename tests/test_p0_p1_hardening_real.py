@@ -1425,3 +1425,63 @@ def test_finding4_valid_subtype_narrowing_enforced_parent_vs_subtype(tmp_path: P
     )
     assert rc_p2 == 0 and rp2["counts"]["schema_change_candidates"] == 1
     assert any(it["code"] == "plays_card_upper_exceeded" for it in rp2["resolution_playbook"])
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_vornachmessung_point2_disk_full_oserror_exits_2_clean_no_partial_report(
+    tmp_path: Path, workers: int
+) -> None:
+    import os
+    import sqlite3
+    import subprocess
+    import sys
+
+    db_path = tmp_path / f"wal_enospc_w{workers}.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("CREATE TABLE IF NOT EXISTS known_keys (key_val TEXT PRIMARY KEY, type_name TEXT NOT NULL)")
+    conn.execute("INSERT INTO known_keys (key_val, type_name) VALUES ('D1', 'drug')")
+    conn.commit()
+    wal_path = Path(f"{db_path}-wal")
+    assert wal_path.exists() and wal_path.stat().st_size > 0
+    try:
+        stream = tmp_path / f"enospc_w{workers}.jsonl"
+        stream.write_text(
+            json.dumps({"id": "d2", "kind": "entity", "type": "drug", "attrs": {"entity_id": "D2", "label": "Drug 2"}})
+            + "\n",
+            encoding="utf-8",
+        )
+        sub_tmp = tmp_path / f"sub_tmp_w{workers}"
+        sub_tmp.mkdir()
+        out_json = tmp_path / f"report_w{workers}.json"
+
+        env = dict(os.environ)
+        env["TMP"] = str(sub_tmp)
+        env["TEMP"] = str(sub_tmp)
+        env["TMPDIR"] = str(sub_tmp)
+        script = (
+            "import errno, shutil, sys\n"
+            "from typedb_graph_validator.cli import main as tgv_main\n"
+            "_orig = shutil.copy2\n"
+            "def _fail_wal(src, dst, *a, **kw):\n"
+            "    if str(src).endswith('-wal'):\n"
+            "        raise OSError(errno.ENOSPC, 'No space left on device')\n"
+            "    return _orig(src, dst, *a, **kw)\n"
+            "shutil.copy2 = _fail_wal\n"
+            f"rc = tgv_main(['--policy-bundle', {str(BIO_BUNDLE_PATH)!r}, '--ingest-jsonl', {str(stream)!r}, "
+            f"'--triage-db', {str(db_path)!r}, '--read-only', '--workers', {str(workers)!r}, "
+            f"'--format', 'json', '--json-output', {str(out_json)!r}, '--quiet'])\n"
+            "sys.exit(rc)\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+    finally:
+        conn.close()
+
+    assert proc.returncode == 2, f"expected rc=2, got {proc.returncode}; stderr={proc.stderr}"
+    assert "Traceback" not in proc.stderr, f"unexpected traceback in stderr:\n{proc.stderr}"
+    assert "ERROR:" in proc.stderr, f"expected ERROR: in stderr:\n{proc.stderr}"
+    assert str(db_path) in proc.stderr or str(wal_path) in proc.stderr, (
+        f"expected path in stderr, got:\n{proc.stderr}"
+    )
+    assert not out_json.exists(), "partial report must not be written on WAL copy failure"
+    assert list(sub_tmp.glob("tgv_ro_wal_*")) == [], "temporary WAL copy directory was not cleaned up"

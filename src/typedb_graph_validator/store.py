@@ -450,26 +450,47 @@ class SQLiteTriageStore:
     def _hydrate_overlay_readonly(self) -> None:
         assert self._overlay is not None
         wal_path = Path(f"{self.path}-wal")
-        has_wal = wal_path.exists() and wal_path.stat().st_size > 0
+        try:
+            has_wal = wal_path.exists() and wal_path.stat().st_size > 0
+        except OSError as exc:
+            raise OSError(
+                exc.errno,
+                f"Failed to inspect read-only WAL sidecar '{wal_path}' for '{self.path}': {exc.strerror or exc}",
+                str(wal_path),
+            ) from exc
         if has_wal:
             # Always hydrate non-empty WAL via a private temp copy so SQLite NEVER creates or mutates -shm in source dir!
-            with tempfile.TemporaryDirectory(prefix="tgv_ro_wal_") as td:
-                tmp_db = Path(td) / "db.sqlite"
-                shutil.copy2(self.path, tmp_db)
-                shutil.copy2(wal_path, Path(f"{tmp_db}-wal"))
-                uri = f"{tmp_db.resolve().as_uri()}?mode=ro"
-                conn = sqlite3.connect(uri, uri=True)
-                try:
-                    _hydrate_overlay_from_conn(conn, self._overlay)
-                finally:
-                    conn.close()
+            try:
+                with tempfile.TemporaryDirectory(prefix="tgv_ro_wal_") as td:
+                    tmp_db = Path(td) / "db.sqlite"
+                    shutil.copy2(self.path, tmp_db)
+                    shutil.copy2(wal_path, Path(f"{tmp_db}-wal"))
+                    uri = f"{tmp_db.resolve().as_uri()}?mode=ro"
+                    conn = sqlite3.connect(uri, uri=True)
+                    try:
+                        _hydrate_overlay_from_conn(conn, self._overlay)
+                    finally:
+                        conn.close()
+            except OSError as exc:
+                raise OSError(
+                    exc.errno,
+                    f"Failed to create read-only WAL copy for '{self.path}' (WAL '{wal_path}'): {exc.strerror or exc}",
+                    str(self.path),
+                ) from exc
             return
-        uri = f"{self.path.resolve().as_uri()}?mode=ro&immutable=1"
-        conn = sqlite3.connect(uri, uri=True)
         try:
-            _hydrate_overlay_from_conn(conn, self._overlay)
-        finally:
-            conn.close()
+            uri = f"{self.path.resolve().as_uri()}?mode=ro&immutable=1"
+            conn = sqlite3.connect(uri, uri=True)
+            try:
+                _hydrate_overlay_from_conn(conn, self._overlay)
+            finally:
+                conn.close()
+        except OSError as exc:
+            raise OSError(
+                exc.errno,
+                f"Failed to open read-only SQLite store '{self.path}': {exc.strerror or exc}",
+                str(self.path),
+            ) from exc
 
     def to_readonly_overlay(self) -> InMemoryTriageStore:
         """Return an in-memory overlay hydrated via SELECTs only, guaranteeing zero disk writes."""

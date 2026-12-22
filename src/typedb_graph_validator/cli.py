@@ -349,7 +349,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 report.verdict.stats.update(commit_stats)
             if fetcher is not None:
                 report.verdict.stats["read_tx_count"] = fetcher.read_tx_count
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     finally:
