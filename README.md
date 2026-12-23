@@ -3,7 +3,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![TypeDB 3.x / TypeQL 3](https://img.shields.io/badge/TypeDB-3.x%20%7C%20TypeQL%203-blueviolet.svg)](https://typedb.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Status: Active Development (Alpha)](https://img.shields.io/badge/Status-Active%20Development%20(Alpha)-orange.svg)](#two-pipeline-architecture-tsv--tgv--tsv)
+[![Status: Beta](https://img.shields.io/badge/Status-Beta-0ea5e9.svg)](#two-pipeline-architecture-tsv--tgv--tsv)
 
 Real-time **continuous-import validator, 5-way issue triage, and actionable resolution reporter** for **TypeDB 3.x (TypeQL 3)** — designed as the slim runtime companion to [`typedb-schema-validator` (TSV)](https://github.com/drpaur/TSV---TypeDB-Schema-Validator).
 
@@ -215,6 +215,8 @@ Docker is **not required** locally. Live tests support two low-RAM alternatives:
 1. **GitHub Actions (0 MB local RAM):** CI automatically runs both `offline-tests` (Python 3.11 & 3.12) and `live-tests` against `typedb/typedb:3.14.1` on `ubuntu-latest`.
 2. **Local native TypeDB 3.x binary (disposable low-RAM server on `127.0.0.1:1799`):**
    - Set `TYPEDB_SERVER_BIN=path/to/typedb-all-windows-3.14.1` (or `TYPEDB_LIVE_EXTERNAL=1` to reuse an already-running instance on `127.0.0.1:1799`; ports `1728–1732` are forbidden) and run `pytest -v -m live`.
+
+See the full step-by-step guide in **[`docs/LIVE_TESTS.md`](docs/LIVE_TESTS.md)**.
 
 ## Contributors
 
