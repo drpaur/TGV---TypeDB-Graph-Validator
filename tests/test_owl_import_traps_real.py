@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import subprocess
-import time
 from pathlib import Path
 
 import pytest
 
+from _live_typedb import live_typedb_driver
 from typedb_graph_validator import (
     DeltaBatch,
     DeltaGate,
@@ -21,7 +20,7 @@ from typedb_graph_validator import (
 
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE_PATH = ROOT / "examples" / "owl_import_traps" / "policy_bundle.json"
-TSV_SCHEMA_PATH = Path(r"E:\AI_P\typedb-schema-validator\examples\owl_import_traps\01_schema.tql")
+TSV_SCHEMA_PATH = ROOT / "examples" / "owl_import_traps" / "01_schema.tql"
 
 PORT = 1799
 CONTAINER_NAME = "tgv_owl_traps_1799"
@@ -464,31 +463,10 @@ def test_trap6_equivalence_preservation_and_classification_gap(tmp_path: Path) -
 
 @pytest.mark.live
 def test_live_owl_import_traps_nary_commit_typedb_3141(tmp_path: Path) -> None:
-    from typedb.driver import Credentials, DriverOptions, DriverTlsConfig, TransactionType, TypeDB  # type: ignore[import-untyped]
+    from typedb.driver import TransactionType  # type: ignore[import-untyped]
 
     bundle = load_policy_bundle(BUNDLE_PATH)
-    subprocess.run(["docker", "rm", "-f", CONTAINER_NAME], capture_output=True, check=False)
-    subprocess.run(
-        ["docker", "run", "-d", "--rm", "--name", CONTAINER_NAME, "-p", f"127.0.0.1:{PORT}:1729", "typedb/typedb:3.14.1"],
-        check=True,
-        capture_output=True,
-    )
-    try:
-        driver = None
-        deadline = time.time() + 45.0
-        while time.time() < deadline:
-            try:
-                driver = TypeDB.driver(
-                    f"127.0.0.1:{PORT}",
-                    Credentials("admin", "password"),
-                    DriverOptions(DriverTlsConfig.disabled()),
-                )
-                break
-            except Exception:  # noqa: BLE001
-                time.sleep(0.5)
-        if driver is None:
-            raise RuntimeError(f"TypeDB failed to start on 127.0.0.1:{PORT}")
-
+    with live_typedb_driver(CONTAINER_NAME, PORT) as driver:
         try:
             if driver.databases.contains(DB_NAME):
                 driver.databases.get(DB_NAME).delete()
@@ -563,6 +541,3 @@ def test_live_owl_import_traps_nary_commit_typedb_3141(tmp_path: Path) -> None:
         finally:
             if driver.databases.contains(DB_NAME):
                 driver.databases.get(DB_NAME).delete()
-            driver.close()
-    finally:
-        subprocess.run(["docker", "rm", "-f", CONTAINER_NAME], capture_output=True, check=False)

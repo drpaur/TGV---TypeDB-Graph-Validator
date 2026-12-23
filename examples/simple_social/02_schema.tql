@@ -1,0 +1,46 @@
+define
+  entity actor @abstract,
+    owns user_id @key,
+    owns created_at @card(1..1),
+    plays membership:member,
+    plays partnership:partner;
+
+  entity person sub actor,
+    owns handle @card(1..1),
+    owns email,
+    owns age,
+    owns account_tier;
+
+  entity organization sub actor,
+    owns group_name @card(1..1);
+
+  entity community_group,
+    owns group_id @key,
+    owns group_name @card(1..1),
+    plays membership:group;
+
+  relation membership,
+    owns link_id @key,
+    relates member @card(1..1),
+    relates group @card(1..1),
+    plays endorsement:endorsed_link;
+
+  relation admin_membership sub membership,
+    relates admin as member @card(1..1);
+
+  person plays admin_membership:admin;
+
+  relation partnership,
+    owns link_id @key,
+    relates partner @card(2..);
+
+  relation endorsement,
+    owns endorsement_id @key,
+    owns endorsement_note,
+    relates endorser @card(1..1),
+    relates endorsed_link @card(1..1);
+
+  person plays endorsement:endorser;
+
+undefine
+  legacy_tag;

@@ -1,0 +1,97 @@
+define
+  attribute concept_id, value string;
+  attribute edge_id, value string;
+  attribute label, value string;
+  attribute epistemic_level, value string @values("tbox_class", "abox_instance");
+  attribute quantifier, value string @values("some", "only", "exact", "instance");
+  attribute provenance_op, value string @values("asserted", "independently_asserted", "owl_inverse_materialized", "ui_nav");
+  attribute ontological_kind, value string @values("class_concept", "individual_instance", "punned_dual");
+  attribute polarity, value string @values("positive", "negative");
+  attribute definition_kind, value string @values("necessary_only", "necessary_and_sufficient");
+  attribute property_name, value string;
+
+  entity ontology_concept,
+    owns concept_id @key,
+    owns label @card(0..1),
+    owns ontological_kind @card(0..1),
+    plays sub_class_of:subtype,
+    plays sub_class_of:supertype,
+    plays has_part:whole,
+    plays has_part:part,
+    plays part_of:part,
+    plays part_of:whole,
+    plays in_taxon:entity_term,
+    plays in_taxon:taxon,
+    plays never_in_taxon:entity_term,
+    plays never_in_taxon:taxon,
+    plays causative_agent:effect,
+    plays causative_agent:agent,
+    plays instance_symmetric_link:endpoint,
+    plays logical_definition:defined_class,
+    plays logical_definition:genus,
+    plays logical_definition:differentia_target;
+
+  entity case_entity,
+    owns concept_id @key,
+    owns label @card(0..1),
+    owns ontological_kind @card(0..1),
+    plays sub_class_of:subtype,
+    plays causative_agent:effect,
+    plays causative_agent:agent,
+    plays instance_symmetric_link:endpoint;
+
+  relation sub_class_of,
+    owns edge_id @key,
+    owns definition_kind @card(0..1),
+    owns polarity @card(0..1),
+    relates subtype @card(1..1),
+    relates supertype @card(1..1);
+
+  relation has_part,
+    owns edge_id @key,
+    owns epistemic_level @card(1..1),
+    owns quantifier @card(0..1),
+    owns provenance_op @card(0..1),
+    owns polarity @card(0..1),
+    relates whole @card(1..1),
+    relates part @card(1..1);
+
+  relation part_of,
+    owns edge_id @key,
+    owns epistemic_level @card(1..1),
+    owns quantifier @card(0..1),
+    owns provenance_op @card(0..1),
+    owns polarity @card(0..1),
+    relates part @card(1..1),
+    relates whole @card(1..1);
+
+  relation in_taxon,
+    owns edge_id @key,
+    owns polarity @card(0..1),
+    relates entity_term @card(1..1),
+    relates taxon @card(1..1);
+
+  relation never_in_taxon,
+    owns edge_id @key,
+    owns polarity @card(0..1),
+    relates entity_term @card(1..1),
+    relates taxon @card(1..1);
+
+  relation causative_agent,
+    owns edge_id @key,
+    owns polarity @card(0..1),
+    relates effect @card(1..1),
+    relates agent @card(1..1);
+
+  relation instance_symmetric_link,
+    owns edge_id @key,
+    relates endpoint @card(2..2);
+
+  relation logical_definition,
+    owns edge_id @key,
+    owns definition_kind @card(1..1),
+    owns property_name @card(1..1),
+    owns quantifier @card(1..1),
+    relates defined_class @card(1..1),
+    relates genus @card(1..1),
+    relates differentia_target @card(1..1);

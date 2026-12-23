@@ -1,0 +1,13 @@
+define
+  attribute user_id, value string;
+  attribute handle, value string @regex("@[a-z0-9_]{3,16}");
+  attribute email, value string @regex("[a-z0-9._+-]+@[a-z0-9.-]+\.[a-z]{2,6}");
+  attribute age, value integer @range(13..120);
+  attribute account_tier, value string @values("free", "pro", "enterprise");
+  attribute created_at, value datetime;
+  attribute group_id, value string;
+  attribute group_name, value string;
+  attribute link_id, value string;
+  attribute endorsement_id, value string;
+  attribute endorsement_note, value string;
+  attribute legacy_tag, value string;

@@ -85,7 +85,7 @@ When importing OWL/OBO/SNOMED/UMLS concepts as ABox entities inside a TypeDB 3.x
 - **Immutable read-only storage:** In `--read-only` mode, `.sqlite`, `.sqlite-wal`, and `.sqlite-shm` remain byte-identical (verified by SHA-256) using a single temporary WAL copy (`1 × (size(.sqlite) + size(.sqlite-wal))`) for single-file `--triage-db` across `w=1, 4, 8`, and no `.shards/` directory is created.
 
 ### Confidence
-- **Automated suite:** **`98` pytest cases** (`93` offline `-m "not live"` + `5` `@pytest.mark.live` Docker TypeDB `3.14.1` tests) with real WAL-mode SQLite stores, real Multi-Shot Clingo + `clingexplaid`, and real `ProcessPoolExecutor` (`spawn`) worker pools — zero mocks on core engine, storage, or parallel paths.
+- **Automated suite:** **`100` pytest cases** (`95` offline `-m "not live"` + `5` `@pytest.mark.live` TypeDB `3.14.1` tests) with real WAL-mode SQLite stores, real Multi-Shot Clingo + `clingexplaid`, and real `ProcessPoolExecutor` (`spawn`) worker pools — zero mocks on core engine, storage, or parallel paths.
 - **Worker-count & lifecycle parity:** Tests parametrised over `1`, `4`, and `8` workers verify identical results across proposal occurrence summing, exact cross-shard `top_blocking_dependencies` (no per-shard `200`-key cap), deterministic input-order DAG cycle rejection, cross-shard non-anchor `plays` bounds, sibling `as` role sums, single read-only WAL copy, 6-mode + 50/50 overlapping + deferred-then-accepted/rejected counts, and multi-run `w=1 ↔ 4 ↔ 8` shard consolidation with zero zombie resurrection.
 - **Engine alignment:** Verified live on TypeDB `3.14.1` (disjunctive pair `READ`, batched idempotent `put` with bisect fallback, biomedical end-to-end patch round-trip, and n-ary OWL import-trap commits) and backed by TypeDB `3.14.1` source citations for inherited `@card` intersection, `[SVL7]`, and `AllInstancesOfSiblingTypeOrSubtypes`.
 
@@ -201,12 +201,20 @@ verdict = gate.validate_batch(DeltaBatch("b1", [DeltaRecord.from_dict({...})]))
 
 ## Testing
 
-`98` total tests: `93` offline tests (`-m "not live"`) and `5` `@pytest.mark.live` Docker TypeDB `3.14.1` tests.
+`100` total tests: `95` offline tests (`-m "not live"`) and `5` `@pytest.mark.live` TypeDB `3.14.1` tests.
 
 ```bash
 pytest -v
 pytest -v -m "not live"
 ```
+
+### Running Live Tests Without Local Docker
+
+Docker is **not required** locally. Live tests support two low-RAM alternatives:
+
+1. **GitHub Actions (0 MB local RAM):** CI automatically runs both `offline-tests` (Python 3.11 & 3.12) and `live-tests` against `typedb/typedb:3.14.1` on `ubuntu-latest`.
+2. **Local native TypeDB 3.x binary (disposable low-RAM server on `127.0.0.1:1799`):**
+   - Set `TYPEDB_SERVER_BIN=path/to/typedb-all-windows-3.14.1` (or `TYPEDB_LIVE_EXTERNAL=1` to reuse an already-running instance on `127.0.0.1:1799`; ports `1728–1732` are forbidden) and run `pytest -v -m live`.
 
 ## Contributors
 

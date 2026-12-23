@@ -1,13 +1,12 @@
-"""Live TypeDB 3.14.1 Docker integration test for TGV (disposable container on 127.0.0.1:1799)."""
+"""Live TypeDB 3.14.1 integration tests for TGV (external, native low-RAM, or disposable Docker)."""
 
 from __future__ import annotations
 
-import subprocess
-import time
 from pathlib import Path
 
 import pytest
 
+from _live_typedb import live_typedb_driver
 from typedb_graph_validator import (
     DeltaBatch,
     DeltaGate,
@@ -22,7 +21,8 @@ from typedb_graph_validator import (
 PORT = 1799
 CONTAINER_NAME = "tgv_live_test_1799"
 DB_NAME = "tgv_live_tmp"
-TSV_SOCIAL_DIR = Path(r"E:\AI_P\typedb-schema-validator\examples\simple_social")
+ROOT = Path(__file__).resolve().parents[1]
+SOCIAL_SCHEMA_DIR = ROOT / "examples" / "simple_social"
 
 
 def _split_blocks(text: str) -> list[str]:
@@ -42,40 +42,19 @@ def _split_blocks(text: str) -> list[str]:
 
 @pytest.mark.live
 def test_live_typedb_schema_verify_fetch_and_conflict(tmp_path: Path) -> None:
-    from typedb.driver import Credentials, DriverOptions, DriverTlsConfig, TransactionType, TypeDB  # type: ignore[import-untyped]
+    from typedb.driver import TransactionType  # type: ignore[import-untyped]
 
     root = Path(__file__).resolve().parents[1]
     bundle = load_policy_bundle(root / "examples" / "simple_social" / "policy_bundle.json")
 
-    subprocess.run(["docker", "rm", "-f", CONTAINER_NAME], capture_output=True, check=False)
-    subprocess.run(
-        ["docker", "run", "-d", "--rm", "--name", CONTAINER_NAME, "-p", f"127.0.0.1:{PORT}:1729", "typedb/typedb:3.14.1"],
-        check=True,
-        capture_output=True,
-    )
-    try:
-        driver = None
-        deadline = time.time() + 45.0
-        while time.time() < deadline:
-            try:
-                driver = TypeDB.driver(
-                    f"127.0.0.1:{PORT}",
-                    Credentials("admin", "password"),
-                    DriverOptions(DriverTlsConfig.disabled()),
-                )
-                break
-            except Exception:  # noqa: BLE001
-                time.sleep(0.5)
-        if driver is None:
-            raise RuntimeError(f"TypeDB failed to start on 127.0.0.1:{PORT}")
-
+    with live_typedb_driver(CONTAINER_NAME, PORT) as driver:
         try:
             if driver.databases.contains(DB_NAME):
                 driver.databases.get(DB_NAME).delete()
             driver.databases.create(DB_NAME)
 
             for fname in ("01_attributes.tql", "02_schema.tql"):
-                content = (TSV_SOCIAL_DIR / fname).read_text(encoding="utf-8")
+                content = (SOCIAL_SCHEMA_DIR / fname).read_text(encoding="utf-8")
                 for blk in _split_blocks(content):
                     with driver.transaction(DB_NAME, TransactionType.SCHEMA) as tx:
                         tx.query(blk).resolve()
@@ -125,31 +104,6 @@ def test_live_typedb_schema_verify_fetch_and_conflict(tmp_path: Path) -> None:
         finally:
             if driver.databases.contains(DB_NAME):
                 driver.databases.get(DB_NAME).delete()
-            driver.close()
-    finally:
-        subprocess.run(["docker", "rm", "-f", CONTAINER_NAME], capture_output=True, check=False)
-
-
-def _boot_live_typedb(container_name: str, port: int):
-    from typedb.driver import Credentials, DriverOptions, DriverTlsConfig, TypeDB  # type: ignore[import-untyped]
-
-    subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, check=False)
-    subprocess.run(
-        ["docker", "run", "-d", "--rm", "--name", container_name, "-p", f"127.0.0.1:{port}:1729", "typedb/typedb:3.14.1"],
-        check=True,
-        capture_output=True,
-    )
-    deadline = time.time() + 45.0
-    while time.time() < deadline:
-        try:
-            return TypeDB.driver(
-                f"127.0.0.1:{port}",
-                Credentials("admin", "password"),
-                DriverOptions(DriverTlsConfig.disabled()),
-            )
-        except Exception:  # noqa: BLE001
-            time.sleep(0.5)
-    raise RuntimeError(f"TypeDB failed to start on 127.0.0.1:{port}")
 
 
 def _commit_schema_file(driver, db_name: str, schema_path: Path) -> None:
@@ -176,10 +130,9 @@ def test_live_batched_idempotent_put_and_bisect_fallback(tmp_path: Path) -> None
 
     root = Path(__file__).resolve().parents[1]
     bundle = load_policy_bundle(root / "examples" / "biomedical_clinical" / "policy_bundle.json")
-    bio_schema = Path(r"E:\AI_P\typedb-schema-validator\examples\biomedical_clinical\01_schema.tql")
+    bio_schema = root / "examples" / "biomedical_clinical" / "01_schema.tql"
 
-    driver = _boot_live_typedb(CONTAINER_NAME, PORT)
-    try:
+    with live_typedb_driver(CONTAINER_NAME, PORT) as driver:
         try:
             if driver.databases.contains(DB_NAME):
                 driver.databases.get(DB_NAME).delete()
@@ -289,9 +242,6 @@ def test_live_batched_idempotent_put_and_bisect_fallback(tmp_path: Path) -> None
         finally:
             if driver.databases.contains(DB_NAME):
                 driver.databases.get(DB_NAME).delete()
-            driver.close()
-    finally:
-        subprocess.run(["docker", "rm", "-f", CONTAINER_NAME], capture_output=True, check=False)
 
 
 @pytest.mark.live
@@ -300,10 +250,9 @@ def test_live_batched_disjunctive_neighborhood_fetcher(tmp_path: Path) -> None:
 
     root = Path(__file__).resolve().parents[1]
     bundle = load_policy_bundle(root / "examples" / "biomedical_clinical" / "policy_bundle.json")
-    bio_schema = Path(r"E:\AI_P\typedb-schema-validator\examples\biomedical_clinical\01_schema.tql")
+    bio_schema = root / "examples" / "biomedical_clinical" / "01_schema.tql"
 
-    driver = _boot_live_typedb(CONTAINER_NAME, PORT)
-    try:
+    with live_typedb_driver(CONTAINER_NAME, PORT) as driver:
         try:
             if driver.databases.contains(DB_NAME):
                 driver.databases.get(DB_NAME).delete()
@@ -363,9 +312,6 @@ def test_live_batched_disjunctive_neighborhood_fetcher(tmp_path: Path) -> None:
         finally:
             if driver.databases.contains(DB_NAME):
                 driver.databases.get(DB_NAME).delete()
-            driver.close()
-    finally:
-        subprocess.run(["docker", "rm", "-f", CONTAINER_NAME], capture_output=True, check=False)
 
 
 @pytest.mark.live
@@ -375,12 +321,11 @@ def test_live_biomedical_end_to_end_and_patch_commit(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[1]
     bio_dir = root / "examples" / "biomedical_clinical"
     bundle = load_policy_bundle(bio_dir / "policy_bundle.json")
-    bio_schema = Path(r"E:\AI_P\typedb-schema-validator\examples\biomedical_clinical\01_schema.tql")
+    bio_schema = bio_dir / "01_schema.tql"
     lines = [ln for ln in (bio_dir / "ingest_stream.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
     all_recs = [DeltaRecord.from_dict(json.loads(ln)) for ln in lines]
 
-    driver = _boot_live_typedb(CONTAINER_NAME, PORT)
-    try:
+    with live_typedb_driver(CONTAINER_NAME, PORT) as driver:
         try:
             if driver.databases.contains(DB_NAME):
                 driver.databases.get(DB_NAME).delete()
@@ -439,6 +384,3 @@ def test_live_biomedical_end_to_end_and_patch_commit(tmp_path: Path) -> None:
         finally:
             if driver.databases.contains(DB_NAME):
                 driver.databases.get(DB_NAME).delete()
-            driver.close()
-    finally:
-        subprocess.run(["docker", "rm", "-f", CONTAINER_NAME], capture_output=True, check=False)

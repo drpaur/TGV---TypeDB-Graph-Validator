@@ -1,0 +1,72 @@
+define
+  attribute entity_id, value string;
+  attribute edge_id, value string;
+  attribute label, value string;
+  attribute atc_code, value string @regex("[A-Z][0-9]{2}[A-Z]{2}[0-9]{2}");
+  attribute cas_number, value string;
+  attribute icd_code, value string @regex("[A-Z][0-9]{2}(\.[0-9]{1,2})?");
+  attribute pmid, value string @regex("[0-9]{4,9}");
+  attribute pub_year, value integer @range(1900..2100);
+  attribute population, value string @values("adult", "pediatric", "geriatric", "general");
+  attribute evidence_grade, value string @values("high", "moderate", "low", "curated");
+  attribute curator_id, value string;
+  attribute notes, value string;
+  attribute min_dose_mg, value integer @range(0..10000);
+  attribute max_dose_mg, value integer @range(0..10000);
+
+  entity bio_entity @abstract,
+    owns entity_id @key,
+    owns label @card(1..1);
+
+  entity drug sub bio_entity,
+    owns atc_code,
+    owns cas_number @unique,
+    plays clinical_claim:agent,
+    plays primary_mechanism:agent @card(0..1);
+
+  entity condition sub bio_entity,
+    owns icd_code,
+    plays clinical_claim:target;
+
+  entity pathway sub bio_entity,
+    plays pathway_part_of:part,
+    plays pathway_part_of:whole,
+    plays primary_mechanism:target;
+
+  entity gene sub bio_entity;
+
+  entity publication,
+    owns pmid @key,
+    owns pub_year,
+    plays evidence_link:source;
+
+  relation pathway_part_of,
+    owns edge_id @key,
+    relates part @card(1..1),
+    relates whole @card(1..1);
+
+  relation clinical_claim @abstract,
+    owns edge_id @key,
+    owns population,
+    owns evidence_grade,
+    owns curator_id,
+    owns notes,
+    relates agent @card(1..1),
+    relates target @card(1..1),
+    plays evidence_link:supported_claim;
+
+  relation treats sub clinical_claim,
+    owns min_dose_mg,
+    owns max_dose_mg;
+
+  relation contraindicated_in sub clinical_claim;
+
+  relation primary_mechanism,
+    owns edge_id @key,
+    relates agent @card(1..1),
+    relates target @card(1..1);
+
+  relation evidence_link,
+    owns edge_id @key,
+    relates supported_claim @card(1..1),
+    relates source @card(1..1);
