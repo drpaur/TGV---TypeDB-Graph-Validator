@@ -10,7 +10,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
 authors = [
-    { name = "typedb-graph-validator contributors" },
+    { name = "Robert Paur" },
 ]
 keywords = ["typedb", "typeql", "graph", "validator", "ingestion", "asp", "clingo", "triage", "rbox", "abox"]
 classifiers = [
